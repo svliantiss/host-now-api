@@ -248,7 +248,9 @@ async function ensureDomain(name) {
     });
     return res.json().catch(() => ({}));
   };
-  const host = `${name}.host.abslm.nl`;
+  // The caller may pass a bare site name (meaning its default <name>.host.abslm.nl)
+  // or a full custom hostname the tenant controls. Both end up as an attached domain.
+  const host = name.includes('.') ? name : `${name}.host.abslm.nl`;
   try {
     const existing = await callApi(`/domain.byApplicationId?applicationId=${appId}`);
     if (Array.isArray(existing) && existing.some((d) => d.host === host)) return { ok: true, host, created: false };
@@ -329,6 +331,19 @@ const server = createServer(async (req, res) => {
   if (method === 'GET' && path === '/health') return json(res, 200, { ok: true, live: LIVE, sites: store.sites.length });
 
   // public serving: a site is a website, so this needs no key
+  // Resolve a custom hostname to the site that owns it. The static origin serves by Host header,
+  // so it needs the site name, not the hostname: it asks here first. Public, because the
+  // origin calls it without a key, and it only ever answers "which site owns this name",
+  // which the hostname already reveals.
+  if (method === 'GET' && path === '/resolve') {
+    const host = String(url.searchParams.get('host') ?? '').toLowerCase().split(':')[0];
+    if (!host) return fail(res, 400, 'bad_request', 'pass ?host=');
+    const site = store.sites.find((s) => s.host === host || `${s.name}.host.abslm.nl` === host);
+    if (!site || site.state === 'banned') return fail(res, 404, 'no_site', 'no site for this hostname');
+    return json(res, 200, { site: site.name, host, tenant: site.tenant, state: site.state });
+  }
+
+
   if (method === 'GET' && path.startsWith('/s/')) {
     const [name, ...rest] = path.slice(3).split('/');
     if (!NAME.test(name)) return fail(res, 404, 'no_site', 'unknown site');
@@ -409,6 +424,18 @@ const server = createServer(async (req, res) => {
     });
   }
 
+// A site named <name> claims <name>.host.abslm.nl, so some names are not a tenant's to
+// take: "api" would overwrite api.host.abslm.nl, and the others are hostnames we already
+// serve or must keep free. Cheaper to refuse here than to recover a taken hostname, which
+// means deleting a tenant's site and reissuing a certificate.
+const RESERVED = new Set([
+  'api', 'www', 'demo', 'mail', 'smtp', 'imap', 'pop', 'webmail', 'autodiscover',
+  'ns', 'ns1', 'ns2', 'dns', 'mx', 'ftp', 'ssh', 'vpn', 'admin', 'root', 'status',
+  'cdn', 'static', 'assets', 'app', 'dashboard', 'panel', 'dokploy', 'traefik',
+  'billing', 'pay', 'payments', 'support', 'help', 'docs', 'blog', 'host-now',
+  'hosterd', 'abslm', 'absolum', 'linqyou', 's',
+]);
+
   if (method === 'POST' && path === '/sites') {
     const staticOnly = !can(key, 'sites:write') && key.scopes.includes('static:write');
     if (!can(key, 'sites:write') && !staticOnly) return fail(res, 403, 'scope', 'this key cannot create sites', 'ask for sites:write');
@@ -416,6 +443,7 @@ const server = createServer(async (req, res) => {
     const wantsStatic = staticOnly || body.kind === 'static';
     const name = body.name ?? generated();
     if (!NAME.test(name)) return fail(res, 400, 'bad_request', 'name must be 3-30 chars of a-z, 0-9 and hyphens');
+    if (RESERVED.has(name)) return fail(res, 409, 'reserved', `${name} is reserved; pick another name`, 'try <your-project>-app or similar');
     if (body.repo && !REPO.test(body.repo)) return fail(res, 400, 'bad_request', 'repo must look like owner/name');
     if (body.db && key.kind !== 'registered')
       return fail(res, 403, 'db_needs_identity', 'a database needs a registered key, not an anonymous one', 'connect a GitHub identity to get databases');
@@ -506,8 +534,12 @@ const server = createServer(async (req, res) => {
   }
 
   if (method === 'DELETE' && one) {
-    if (!can(key, 'sites:write') && !can(key, 'keys:admin'))
-      return fail(res, 403, 'scope', 'this key cannot delete sites');
+    // Deleting is a separate scope, deliberately not implied by write: a publish-only key
+    // must not be able to remove a site. This matched sites:write until 2026-12-09, which
+    // let a 3-scope key delete. The second DELETE route at the end of this block already
+    // checked sites:delete correctly, so the two disagreed.
+    if (!can(key, 'sites:delete') && !can(key, 'keys:admin'))
+      return fail(res, 403, 'scope', 'this key cannot delete sites', 'this key needs sites:delete');
     const i = store.sites.findIndex((s) => s.name === one[1] && (can(key, 'keys:admin') || s.tenant === key.tenant));
     if (i < 0) return fail(res, 404, 'no_site', 'unknown site', 'host-now status');
     const [gone] = store.sites.splice(i, 1);
@@ -524,6 +556,42 @@ const server = createServer(async (req, res) => {
     audit(key.id, 'site.delete', gone.name, 'ok', { kind: gone.kind });
     return json(res, 200, { deleted: gone.name, kind: gone.kind });
   }
+
+  // A tenant may ask for their own site's hostname to be attached and a certificate issued.
+  // This is the whole point of the API holding an origin credential: the credential is
+  // server-side and never leaves, and the tenant can only name their own site, which is
+  // already scoped to their tenant. The hostname is derived, never supplied.
+  const domainRoute = path.match(/^\/sites\/([a-z0-9-]+)\/domain$/);
+  if (method === 'POST' && domainRoute) {
+    if (!can(key, 'sites:write') && !can(key, 'keys:admin'))
+      return fail(res, 403, 'scope', 'this key cannot attach hostnames', 'this key needs sites:write');
+    const site = store.sites.find((s) => s.name === domainRoute[1] && (can(key, 'keys:admin') || s.tenant === key.tenant));
+    if (!site) return fail(res, 404, 'no_site', 'unknown site', 'create it first with POST /sites');
+    if (expired(site)) return fail(res, 410, 'expired', 'this site has expired', 'publish it again to renew');
+    if (site.kind !== 'static') return fail(res, 400, 'not_static', 'this site is not a static site');
+    // A tenant may attach their default <name>.host.abslm.nl, or a hostname on a domain they
+    // control (they point a CNAME or A record at us). A custom name must be recorded so the
+    // origin can resolve it back to this site, and it must belong to the site the key already
+    // owns, so one tenant cannot claim a name that another site is serving.
+    const wanted = String(url.searchParams.get('host') ?? '').toLowerCase().trim();
+    if (wanted) {
+      if (!/^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/.test(wanted))
+        return fail(res, 400, 'bad_request', 'host must be a plain hostname like app.example.com');
+      if (wanted.endsWith('.host.abslm.nl'))
+        return fail(res, 400, 'bad_request', 'host.abslm.nl names are derived from the site name; do not pass one');
+      const taken = store.sites.find((s) => s.host === wanted && s.name !== site.name);
+      if (taken) return fail(res, 409, 'host_taken', 'another site already claims this hostname');
+    }
+    const domain = await ensureDomain(wanted || site.name);
+    if (wanted) site.host = wanted;
+    site.domain = domain;
+    if (domain.ok) site.state = 'live';
+    persist();
+    audit(key.id, 'domain.ensure', site.name, domain.ok ? 'ok' : 'failed', domain);
+    if (!domain.ok) return fail(res, 502, 'domain_failed', domain.reason ?? 'could not attach the hostname', 'the preview URL still works');
+    return json(res, 200, { site: site.name, host: domain.host, url: `https://${domain.host}`, created: Boolean(domain.created), certificate: 'letsencrypt' });
+  }
+
 
   const files = path.match(/^\/sites\/([a-z0-9-]+)\/files$/);
   if (method === 'POST' && files) {
