@@ -542,11 +542,6 @@ const RESERVED = new Set([
       expiresAt: ttlMs(body) ? new Date(Date.now() + ttlMs(body)).toISOString() : null,
     };
     const plan = planFor(site);
-    if (!LIVE) {
-      store.sites.push(site);
-      audit(key.id, 'site.plan', name, 'ok', { steps: plan.steps.length });
-      return json(res, 201, { site, plan });
-    }
     // A server deploy provisions a real container on the origin host. If Dokploy is not
     // configured we say so plainly rather than returning a plan that looks like progress.
     if (wantsStatic) {
