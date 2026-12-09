@@ -19,6 +19,12 @@ const MASTER = process.env.HOSTERD_MASTER_KEY ?? '';
 const HOME = process.env.HOSTERD_HOME ?? join(homedir(), '.hosterd');
 const DB = join(HOME, 'hosterd.json');
 const ADMIN = process.env.HOSTERD_ADMIN_KEY ?? '';
+// A secret must survive a round trip without being printed by a GET. The key names are
+// useful for debugging ("is SECRET_TOKEN set?"); the values are not ours to echo back.
+const redact = (site) => site && site.env
+  ? { ...site, env: Object.fromEntries(Object.keys(site.env).map((k) => [k, "<set>"])) }
+  : site;
+
 const LIVE = process.env.HOSTERD_LIVE === '1' && Boolean(process.env.DOKPLOY_TOKEN);
 
 const SCOPES = new Set(['sites:read', 'sites:write', 'sites:delete', 'db:read', 'db:write', 'keys:admin', 'log:read', 'static:write']);
@@ -552,6 +558,9 @@ const RESERVED = new Set([
       // A database must be asked for. Defaulting to true provisioned Postgres for
       // every site, including ones that only ever serve files.
       db: wantsStatic ? false : Boolean(body.db ?? false),
+      // Environment for a server. Kept on the record so a redeploy re-applies it, and never
+      // written back out in a GET, so a shared screen does not leak a secret.
+      env: wantsStatic ? null : (body.env && typeof body.env === 'object' ? body.env : null),
       url: `https://${name}.host.abslm.nl`, state: 'planned', createdAt: now(),
       // Optional life. Without it a published site lives until someone deletes it, which is how
       // the store filled with test sites.
@@ -606,7 +615,7 @@ const RESERVED = new Set([
       if (r?.ok) { sites++; files += payload.length; }
     }
     audit(key.id, 'sites.republish', `${sites} sites`, 'ok', { files });
-    return json(res, 200, { sites, files });
+    return json(res, 200, { sites: sites.map(redact), files });
   }
 
   const banRoute = path.match(/^\/sites\/([a-z0-9-]+)\/ban$/);
@@ -632,7 +641,7 @@ const RESERVED = new Set([
     if (!can(key, 'sites:read')) return fail(res, 403, 'scope', 'this key cannot read sites');
     const site = store.sites.find((s) => s.name === one[1] && (can(key, 'keys:admin') || s.tenant === key.tenant));
     if (!site) return fail(res, 404, 'no_site', 'unknown site', 'host-now status');
-    return json(res, 200, site);
+    return json(res, 200, redact(site));
   }
 
   if (method === 'DELETE' && one) {
@@ -757,7 +766,7 @@ const RESERVED = new Set([
     site.state = 'stopped';
     persist();
     audit(key.id, 'site.stop', site.name, 'ok');
-    return json(res, 200, site);
+    return json(res, 200, redact(site));
   }
 
   // delete is a separate scope, deliberately not implied by write
