@@ -735,7 +735,9 @@ function ghManifest() {
     setup_url: `${base}/github/setup`,
     // read code and metadata, nothing else. No writes, no issues, no org access.
     default_permissions: { contents: 'read', metadata: 'read' },
-    public: false,
+    // MUST be public. A private App can only be installed by the account that owns it, so every
+    // customer would be unable to install it and the whole login flow would dead-end.
+    public: true,
     request_oauth_on_install: false,
   };
 }
