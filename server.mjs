@@ -751,6 +751,28 @@ button{font-size:1rem;padding:.7rem 1.2rem;border-radius:.5rem;border:0;backgrou
 code{background:#f4f4f4;padding:.15rem .35rem;border-radius:.25rem}small{color:#666}a{color:#0645ad}</style>
 ${bodyHtml}`;
 
+// The install URL is /apps/<slug>/installations/new and the slug changes if the App is renamed.
+// Resolve it from GitHub (signed with the stored key) so a rename is transparent, and cache it.
+async function canonicalSlug(app) {
+  try {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const head = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT' })).toString('base64url');
+    const body = Buffer.from(JSON.stringify({ iat: nowSec - 60, exp: nowSec + 300, iss: Number(app.appId) })).toString('base64url');
+    const jwt = `${head}.${body}.${createSign('RSA-SHA256').update(`${head}.${body}`).sign(app.pem, 'base64url')}`;
+    const r = await fetch('https://api.github.com/app', {
+      headers: { authorization: `Bearer ${jwt}`, accept: 'application/vnd.github+json', 'user-agent': 'host-now' },
+      signal: AbortSignal.timeout(8_000),
+    });
+    if (!r.ok) return app.slug;
+    const info = await r.json();
+    if (info?.slug && store.githubApp && store.githubApp.slug !== info.slug) {
+      store.githubApp.slug = info.slug;
+      persist();
+    }
+    return info?.slug ?? app.slug;
+  } catch { return app.slug; }
+}
+
 // Operator diagnostic: prove the stored App credentials actually sign. A JWT accepted by GET /app
 // is the same primitive every installation token is minted from, so a green result here means a
 // private clone will authenticate. Without it, a bad PEM fails silently as an anonymous clone.
@@ -818,8 +840,9 @@ if (method === 'GET' && (path === '/github/connect' || path.startsWith('/github/
       'operator: run GET /github/app/new?admin=... once, then GET /github/selfcheck?admin=... to confirm');
   }
   const state = makeState(rec.tenant);
+  const slug = await canonicalSlug(app);
   // Straight to GitHub's own install screen, scoped to this customer's account.
-  res.writeHead(302, { location: `https://github.com/apps/${app.slug}/installations/new?state=${state}` });
+  res.writeHead(302, { location: `https://github.com/apps/${slug}/installations/new?state=${state}` });
   return res.end();
 }
 
