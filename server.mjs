@@ -186,6 +186,27 @@ function planFor(site) {
 
 
 
+// Deleting a site must delete the container too. It did not until 2026-12-09: the record went
+// away and the app kept running and kept claiming the hostname, so the next site with the same
+// name produced two backends on one router and Traefik answered 502 for both.
+async function teardownServer(site) {
+  const token = process.env.HOSTERD_DOKPLOY_TOKEN;
+  if (!token || !site.appId) return { ok: true, skipped: !token ? 'no credentials' : 'no appId' };
+  const base = process.env.HOSTERD_DOKPLOY_API ?? 'https://dp.abslm.nl/api';
+  const call = async (path, body) => {
+    const res = await fetch(base + path, {
+      method: 'POST',
+      headers: { 'x-api-key': token, 'content-type': 'application/json' },
+      body: JSON.stringify(body ?? {}),
+    });
+    return { status: res.status, ok: res.ok };
+  };
+  const app = await call('/application.delete', { applicationId: site.appId });
+  let db = null;
+  if (site.db) db = await call('/postgres.remove', { postgresId: site.postgresId });
+  return { ok: app.ok, app: app.status, db: db?.status ?? null };
+}
+
 // ---- live: provision a real container on the origin host -------------------------------
 // These are the exact calls that were proved by hand against this Dokploy before being
 // written down: create the app, bind the repo, force a Dockerfile build, attach the
