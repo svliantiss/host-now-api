@@ -810,8 +810,9 @@ if (method === 'GET' && (path === '/github/connect' || path.startsWith('/github/
   if (!rec) return fail(res, 401, 'bad_key', 'a valid key is needed to connect GitHub', 'pass ?key=hn_live_...');
   const app = operatorApp();
   if (!app) {
-    return fail(res, 503, 'no_app', 'the operator has not registered the GitHub App yet',
-      'an operator runs GET /github/app/new once');
+    return fail(res, 503, 'no_app',
+      'the operator has not registered the GitHub App, or its credentials are missing',
+      'operator: run GET /github/app/new?admin=... once, then GET /github/selfcheck?admin=... to confirm');
   }
   const state = makeState(rec.tenant);
   // Straight to GitHub's own install screen, scoped to this customer's account.
