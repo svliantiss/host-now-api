@@ -32,7 +32,7 @@ const ANON_ON = process.env.HOSTERD_ANON === '1';
 const anonHits = new Map(); // ip -> [timestamps]
 
 // ---- store ---------------------------------------------------------------
-function blank() { return { version: 1, tenants: [], keys: [], sites: [], audit: [] }; }
+function blank() { return { version: 1, tenants: [], keys: [], sites: [], audit: [], github: [], githubApp: null }; }
 if (!process.env.DATABASE_URL) { console.error('FATAL: DATABASE_URL is required'); process.exit(1); }
 const pool = new pg.Pool({
   connectionString: process.env.DATABASE_URL,
@@ -250,9 +250,10 @@ async function provisionServer(site) {
   // A private repo needs a token. If the customer connected their GitHub App, mint a short-lived
   // installation token; if they did not, the clone of a public repo needs nothing at all.
   let cloneAuth = null;
-  const gh = (store.github ?? []).find((g) => g.tenant === site.tenant && g.installationId && g.pem);
-  if (gh) {
-    const token = await mintInstallationToken(gh.installationId, gh.pem, gh.appId);
+  const gh = (store.github ?? []).find((g) => g.tenant === site.tenant && g.installationId);
+  const ghApp = store.githubApp;
+  if (gh && ghApp?.pem) {
+    const token = await mintInstallationToken(gh.installationId, ghApp.pem, ghApp.appId);
     if (token) cloneAuth = `x-access-token:${token}@`;
   }
   if (site.repo) {
@@ -511,6 +512,16 @@ async function pollOnce() {
   polling = true;
   try {
     const watched = store.sites.filter((s) => s.kind === 'server' && s.repo && s.appId && s.state !== 'stopped');
+    // A private repo's push arrives as a signed webhook rather than a pollable public head, so
+    // honour that flag first. It costs nothing for public repos, which never set it.
+    for (const site of watched.filter((s) => s.pendingDeploy)) {
+      site.pendingDeploy = false;
+      site.lastPushAt = now();
+      const out = await redeploy(site);
+      site.lastDeploy = { at: now(), from: site.commit?.slice(0, 7) ?? null, to: site.commit?.slice(0, 7) ?? null, ok: out.ok, via: 'webhook' };
+      audit(site.tenant, 'site.push', site.name, out.ok ? 'ok' : 'failed', { via: 'webhook', repo: site.repo });
+      persist();
+    }
     for (const site of watched) {
       const branch = site.branch ?? 'main';
       const sha = await headSha(site.repo, branch);
@@ -700,117 +711,181 @@ const server = createServer(async (req, res) => {
     return json(res, 200, { tenant: rec.tenant, scopes: rec.scopes, expiresAt: rec.expiresAt, id: rec.id });
   }
 
-// ---- GitHub App login -------------------------------------------------------------------
-// GET /github/connect returns a page with a one-click "Create GitHub App" button. This is the
-// "log in with GitHub App" step: the customer authorises it, sees exactly which repos, and can
-// revoke it from their own GitHub settings at any time.
-if (method === 'GET' && (path === '/github/connect' || path.startsWith('/github/connect?'))) {
-  const state = randomBytes(16).toString('hex');
-  // who is asking: the key in the query, so the installation is stored against that tenant
-  const k = String(url.searchParams.get('key') ?? '');
-  const rec = resolveKey(k);   // same hash lookup as every other route; keys are never stored raw
-  if (!rec) return fail(res, 401, 'bad_key', 'a valid key is needed to connect GitHub', 'pass ?key=hn_live_...');
-  GH_STATE.set(state, { tenant: rec.tenant, at: Date.now() });
-  const publicBase = process.env.HOSTERD_PUBLIC_BASE ?? 'https://api.host.abslm.nl';
-  const manifest = JSON.stringify(manifestFor(state));
-  res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-  return res.end(`<!doctype html>
-<meta charset="utf-8"><title>Connect GitHub to host-now</title>
-<style>body{font:16px/1.6 ui-sans-serif,system-ui;max-width:40rem;margin:4rem auto;padding:0 1.5rem;color:#111}
-button{font-size:1rem;padding:.7rem 1.2rem;border-radius:.5rem;border:0;background:#111;color:#fff;cursor:pointer}
-code{background:#f4f4f4;padding:.15rem .35rem;border-radius:.25rem}small{color:#666}</style>
-<h1>Connect GitHub</h1>
-<p>This creates a GitHub App on <strong>your</strong> account, installed on only the repositories
-you choose, with read access to code and metadata. Nothing else is requested and you can revoke it
-at any time in your GitHub settings.</p>
-<form action="https://github.com/settings/apps/new?state=${state}" method="post">
-<input type="hidden" name="manifest" value='${manifest}'>
-<button type="submit">Create GitHub App and install</button>
-</form>
-<p><small>After you approve, GitHub returns you here, the app is registered, and this key can deploy
-your private repositories. Public repositories never need this.</small></p>`);
+// ---- GitHub App login -------------------------------------------------------------------------
+// Design: ONE App is registered once, by the operator. Each customer then "logs in with GitHub" by
+// INSTALLING that App on the repositories they choose. The installation is the grant: it is visible
+// in the customer's own github.com/settings/installations and revocable there at any moment. We
+// never see a password, and no personal access token is ever asked for.
+//
+// GitHub's App Manifest flow is the only way to create an App and it is browser-only by GitHub's
+// design, so it runs once at /github/app/new and the result is stored as store.githubApp.
+const GH_STATE = new Map();                 // state -> { tenant, at }
+const GH_STATE_TTL_MS = 15 * 60_000;
+
+const ghPublicBase = () => process.env.HOSTERD_PUBLIC_BASE ?? 'https://api.host.abslm.nl';
+const operatorApp = () => store.githubApp ?? null;
+
+function ghManifest() {
+  const base = ghPublicBase();
+  return {
+    name: 'host-now',
+    url: 'https://host.abslm.nl',
+    hook_attributes: { url: `${base}/github/hook`, active: true },
+    redirect_url: `${base}/github/setup`,
+    setup_url: `${base}/github/setup`,
+    // read code and metadata, nothing else. No writes, no issues, no org access.
+    default_permissions: { contents: 'read', metadata: 'read' },
+    public: false,
+    request_oauth_on_install: false,
+  };
 }
 
-// GitHub sends the customer here after they create the app. The code is good for one hour.
+// A JWT asserts "we are this App", the installation token it buys is scoped to that installation
+// and expires in an hour, so nothing long-lived is stored anywhere.
+async function mintInstallationToken(installationId, pem, appId) {
+  const key = pem ?? process.env.HOSTERD_GH_APP_PEM;
+  const id = appId ?? process.env.HOSTERD_GH_APP_ID;
+  if (!id || !key) return null;
+  const nowSec = Math.floor(Date.now() / 1000);
+  const head = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT' })).toString('base64url');
+  const body = Buffer.from(JSON.stringify({ iat: nowSec - 60, exp: nowSec + 540, iss: Number(id) })).toString('base64url');
+  const sig = createSign('RSA-SHA256').update(`${head}.${body}`).sign(key, 'base64url');
+  const r = await fetch(`https://api.github.com/app/installations/${installationId}/access_tokens`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${head}.${body}.${sig}`, accept: 'application/vnd.github+json', 'user-agent': 'host-now' },
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (!r.ok) return null;
+  return (await r.json())?.token ?? null;
+}
+
+const ghPage = (title, bodyHtml) => `<!doctype html>
+<meta charset="utf-8"><title>${title}</title>
+<style>body{font:16px/1.65 ui-sans-serif,system-ui;max-width:42rem;margin:4rem auto;padding:0 1.5rem;color:#111}
+button{font-size:1rem;padding:.7rem 1.2rem;border-radius:.5rem;border:0;background:#111;color:#fff;cursor:pointer}
+code{background:#f4f4f4;padding:.15rem .35rem;border-radius:.25rem}small{color:#666}a{color:#0645ad}</style>
+${bodyHtml}`;
+
+// Operator, once: register the App that every customer will install.
+if (method === 'GET' && path === '/github/app/new') {
+  if (!isAdmin) return fail(res, 401, 'admin_required', 'operator only: this registers the shared App');
+  const state = randomBytes(16).toString('hex');
+  GH_STATE.set(state, { tenant: '*app*', at: Date.now() });
+  res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+  return res.end(ghPage('Register the host-now GitHub App', `
+<h1>Register the host-now GitHub App</h1>
+<p>One click. This creates the App that customers will install. It asks for read access to code and
+metadata only, and is not public.</p>
+<form action="https://github.com/settings/apps/new?state=${state}" method="post">
+  <input type="hidden" name="manifest" value='${JSON.stringify(ghManifest())}'>
+  <button type="submit">Register GitHub App</button>
+</form>
+<p><small>Run this once. After it, every customer connects by installing the App.</small></p>`));
+}
+
+// Customer: log in with GitHub by installing the App on the repos they choose.
+if (method === 'GET' && (path === '/github/connect' || path.startsWith('/github/connect?'))) {
+  const rec = resolveKey(String(url.searchParams.get('key') ?? ''));
+  if (!rec) return fail(res, 401, 'bad_key', 'a valid key is needed to connect GitHub', 'pass ?key=hn_live_...');
+  const app = operatorApp();
+  if (!app) {
+    return fail(res, 503, 'no_app', 'the operator has not registered the GitHub App yet',
+      'an operator runs GET /github/app/new once');
+  }
+  const state = randomBytes(16).toString('hex');
+  GH_STATE.set(state, { tenant: rec.tenant, at: Date.now() });
+  // Straight to GitHub's own install screen, scoped to this customer's account.
+  res.writeHead(302, { location: `https://github.com/apps/${app.slug}/installations/new?state=${state}` });
+  return res.end();
+}
+
+// GitHub returns here twice: once with ?code= after App creation (operator), once with
+// ?installation_id= after a customer installs it.
 if (method === 'GET' && path === '/github/setup') {
   const code = url.searchParams.get('code');
   const state = url.searchParams.get('state');
   const installationId = url.searchParams.get('installation_id');
+  const pending = state ? GH_STATE.get(state) : null;
+  if (pending && Date.now() - pending.at > GH_STATE_TTL_MS) { GH_STATE.delete(state); }
+  const fresh = state ? GH_STATE.get(state) : null;
 
-  // Case 1: the app already exists and was just installed. GitHub sends installation_id, no code.
-  if (installationId && !code) {
-    const rec = (store.github ?? [])[0];
-    if (!rec) return fail(res, 400, 'no_app', 'no GitHub App is registered yet', 'start at /github/connect');
-    rec.installationId = String(installationId);
-    rec.installedAt = now();
+  if (code) {
+    // Operator finished registering the App. Exchange the one-hour code for the real credentials.
+    if (!isAdmin && pending?.tenant !== '*app*') return fail(res, 401, 'admin_required', 'only the operator may register the App');
+    const conv = await fetch(`https://api.github.com/app-manifests/${code}/conversions`, {
+      method: 'POST',
+      headers: { accept: 'application/vnd.github+json', 'user-agent': 'host-now' },
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!conv.ok) return fail(res, 502, 'exchange_failed', `GitHub rejected the code (${conv.status})`, 'rerun /github/app/new');
+    const a = await conv.json();
+    store.githubApp = {
+      appId: String(a.id), slug: a.slug, pem: a.pem, clientId: a.client_id,
+      htmlUrl: a.html_url, webhookSecret: a.webhook_secret ?? null, registeredAt: now(),
+    };
+    if (store.githubApp.webhookSecret && !process.env.HOSTERD_GH_HOOK_SECRET) {
+      process.env.HOSTERD_GH_HOOK_SECRET = store.githubApp.webhookSecret;
+    }
     persist();
-    audit(rec.tenant, 'github.install', rec.slug, 'ok', { installationId: rec.installationId });
+    audit('*app*', 'github.app.register', a.slug, 'ok', { appId: String(a.id) });
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-    return res.end(`<!doctype html><meta charset="utf-8"><title>Installed</title>
-<style>body{font:16px/1.6 ui-sans-serif,system-ui;max-width:40rem;margin:4rem auto;padding:0 1.5rem}</style>
-<h1>GitHub App installed</h1><p>Installation <code>${rec.installationId}</code> is linked. Private repositories from this installation can now be deployed.</p>`);
+    return res.end(ghPage('App registered', `<h1>App registered</h1>
+<p><code>${a.slug}</code> is the App customers will install.</p>
+<p>Connect a customer with <code>host-now github</code>, or send them
+<a href="${a.html_url}/installations/new">the install link</a>.</p>`));
   }
 
-  const pending = state ? GH_STATE.get(state) : null;
-  if (pending && Date.now() - pending.at > GH_LOGIN_TTL_MS) GH_STATE.delete(state);
-  if (!code) return fail(res, 400, 'no_code', 'GitHub did not return a code', 'start again at /github/connect');
-  const conv = await fetch(`https://api.github.com/app-manifests/${code}/conversions`, {
-    method: 'POST',
-    headers: { accept: 'application/vnd.github+json', 'user-agent': 'host-now' },
-    signal: AbortSignal.timeout(15_000),
-  });
-  if (!conv.ok) return fail(res, 502, 'exchange_failed', `GitHub rejected the code (${conv.status})`, 'start again at /github/connect');
-  const app = await conv.json();
-  // Store per tenant. The private key is the only sensitive part and it never leaves the server.
-  const gh = {
-    tenant: pending?.tenant ?? null,
-    appId: String(app.id),
-    slug: app.slug,
-    pem: app.pem,
-    clientId: app.client_id,
-    htmlUrl: app.html_url,
-    installationId: null,
-    connectedAt: now(),
-  };
-  store.github = (store.github ?? []).filter((g) => g.tenant !== gh.tenant).concat(gh);
-  persist();
-  audit(gh.tenant, 'github.connect', gh.slug, 'ok', { appId: gh.appId });
-  res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-  return res.end(`<!doctype html><meta charset="utf-8"><title>Connected</title>
-<style>body{font:16px/1.6 ui-sans-serif,system-ui;max-width:40rem;margin:4rem auto;padding:0 1.5rem}</style>
-<h1>Connected</h1><p>GitHub App <code>${app.slug}</code> is now linked to this account.</p>
-<p>Install it on the repositories you want to deploy: <a href="${app.html_url}/installations/new">choose repositories</a>.</p>
-<p>Then deploy a private repo the usual way. Public repos need none of this.</p>`);
+  if (installationId) {
+    // A customer installed the App. This is the grant; store it against their tenant.
+    const tenant = fresh?.tenant && fresh.tenant !== '*app*' ? fresh.tenant : null;
+    if (!tenant) return fail(res, 400, 'no_state', 'installation arrived without a state, so it cannot be tied to a tenant', 'start again at /github/connect');
+    store.github = (store.github ?? []).filter((g) => g.tenant !== tenant);
+    store.github.push({ tenant, installationId: String(installationId), connectedAt: now() });
+    persist();
+    audit(tenant, 'github.install', String(installationId), 'ok', { installationId: String(installationId) });
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    return res.end(ghPage('GitHub connected', `<h1>GitHub connected</h1>
+<p>Installation <code>${installationId}</code> is linked to your account. Private repositories on it
+can now be deployed, and pushes to them redeploy automatically.</p>
+<p>You can revoke this any time at
+<a href="https://github.com/settings/installations">github.com/settings/installations</a>.</p>`));
+  }
+
+  return fail(res, 400, 'no_code', 'GitHub returned neither a code nor an installation', 'start again');
 }
 
-// GitHub calls this when the app is installed, and on push when the app has a hook.
+// GitHub calls this on install and on push. It is unauthenticated by nature, so it must verify the
+// HMAC signature; without that, anyone could post an installation id or fake a push.
 if (method === 'POST' && path === '/github/hook') {
-  // This route is unauthenticated by nature (GitHub calls it), so it must verify the HMAC that
-  // GitHub signs with the app's webhook secret. Without this, anyone could post an installation id.
-  const secret = process.env.HOSTERD_GH_HOOK_SECRET;
+  const secret = process.env.HOSTERD_GH_HOOK_SECRET ?? operatorApp()?.webhookSecret ?? null;
   const sigHeader = req.headers['x-hub-signature-256'];
   const rawBody = await readRaw(req);
-  if (secret) {
-    if (!sigHeader) return fail(res, 401, 'no_signature', 'missing x-hub-signature-256');
-    const want = 'sha256=' + createHmac('sha256', secret).update(rawBody).digest('hex');
-    const got = Buffer.from(String(sigHeader));
-    const exp = Buffer.from(want);
-    if (got.length !== exp.length || !timingSafeEqual(got, exp))
-      return fail(res, 401, 'bad_signature', 'signature does not match');
-  } else {
-    // No secret configured: accept nothing that could change state. It still logs, which is how
-    // an operator notices the secret was never set.
-    console.error('github hook: HOSTERD_GH_HOOK_SECRET is unset, so the hook is read-only');
-  }
-  const body = rawBody ? JSON.parse(rawBody) : {};
+  if (!secret) return fail(res, 503, 'no_secret', 'no webhook secret is configured, refusing to trust the payload');
+  if (!sigHeader) return fail(res, 401, 'no_signature', 'missing x-hub-signature-256');
+  const want = 'sha256=' + createHmac('sha256', secret).update(rawBody).digest('hex');
+  const got = Buffer.from(String(sigHeader));
+  const exp = Buffer.from(want);
+  if (got.length !== exp.length || !timingSafeEqual(got, exp))
+    return fail(res, 401, 'bad_signature', 'signature does not match');
+
+  let body = {};
+  try { body = JSON.parse(rawBody); } catch { return fail(res, 400, 'bad_json', 'body is not JSON'); }
   const inst = body?.installation?.id ?? null;
   const repo = body?.repository?.full_name ?? null;
-  if (inst) {
-    const rec = (store.github ?? []).find((g) => g.pem);
-    if (rec && !rec.installationId) { rec.installationId = String(inst); persist(); }
-  }
+  const action = body?.action ?? null;
 
-  audit('github', 'github.hook', repo ?? 'unknown', 'ok', { installation: inst, action: body?.action ?? null });
+  // A push to a repo we deploy: redeploy now, which is what makes private repos update on push too.
+  if (body?.ref && repo) {
+    const branch = String(body.ref).replace('^refs/heads/', '');
+    const hit = store.sites.find((s) => s.repo?.toLowerCase() === repo.toLowerCase()
+      && s.kind === 'server' && (s.branch ?? 'main') === branch);
+    if (hit) {
+      hit.pendingDeploy = true;
+      persist();
+      audit(hit.tenant, 'github.push', `${repo}@${branch}`, 'ok', { site: hit.name });
+    }
+  }
+  audit('github', 'github.hook', repo ?? 'unknown', 'ok', { installation: inst, action });
   return json(res, 200, { ok: true });
 }
 
