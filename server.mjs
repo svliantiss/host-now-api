@@ -745,6 +745,42 @@ button{font-size:1rem;padding:.7rem 1.2rem;border-radius:.5rem;border:0;backgrou
 code{background:#f4f4f4;padding:.15rem .35rem;border-radius:.25rem}small{color:#666}a{color:#0645ad}</style>
 ${bodyHtml}`;
 
+// Operator diagnostic: prove the stored App credentials actually sign. A JWT accepted by GET /app
+// is the same primitive every installation token is minted from, so a green result here means a
+// private clone will authenticate. Without it, a bad PEM fails silently as an anonymous clone.
+if (method === 'GET' && path === '/github/selfcheck') {
+  const qAdmin = String(url.searchParams.get('admin') ?? '');
+  if (!(isAdmin || (ADMIN && qAdmin === ADMIN)))
+    return fail(res, 401, 'admin_required', 'operator only');
+  const app = operatorApp();
+  if (!app) return fail(res, 503, 'no_app', 'no GitHub App is configured');
+  const nowSec = Math.floor(Date.now() / 1000);
+  const head = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT' })).toString('base64url');
+  const body = Buffer.from(JSON.stringify({ iat: nowSec - 60, exp: nowSec + 540, iss: Number(app.appId) })).toString('base64url');
+  let jwt;
+  try {
+    jwt = `${head}.${body}.${createSign('RSA-SHA256').update(`${head}.${body}`).sign(app.pem, 'base64url')}`;
+  } catch (err) {
+    return json(res, 500, { ok: false, reason: 'pem_unusable', detail: String(err?.message ?? err), appId: app.appId });
+  }
+  const r = await fetch('https://api.github.com/app', {
+    headers: { authorization: `Bearer ${jwt}`, accept: 'application/vnd.github+json', 'user-agent': 'host-now' },
+    signal: AbortSignal.timeout(10_000),
+  });
+  const info = await r.json().catch(() => ({}));
+  if (!r.ok) return json(res, 502, { ok: false, reason: 'github_rejected', status: r.status, detail: info?.message ?? null, appId: app.appId });
+  const inst = await fetch('https://api.github.com/app/installations', {
+    headers: { authorization: `Bearer ${jwt}`, accept: 'application/vnd.github+json', 'user-agent': 'host-now' },
+    signal: AbortSignal.timeout(10_000),
+  }).then((x) => x.json()).catch(() => []);
+  return json(res, 200, {
+    ok: true, appId: String(info.id), slug: info.slug, name: info.name, public: info.public,
+    permissions: info.permissions ?? null,
+    installations: Array.isArray(inst) ? inst.map((i) => ({ id: i.id, account: i.account?.login, repos: i.repository_selection })) : [],
+    storedTenants: (store.github ?? []).map((g) => ({ tenant: g.tenant, installationId: g.installationId })),
+  });
+}
+
 // Operator, once: register the App that every customer will install.
 if (method === 'GET' && path === '/github/app/new') {
   // A browser cannot send the x-hosterd-admin header, so this one route also accepts the admin key
