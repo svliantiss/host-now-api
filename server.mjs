@@ -634,6 +634,8 @@ const RESERVED = new Set([
     }
     site.state = 'deploying';
     site.appId = made.appId;
+  // the database outlives the request unless its id is kept, and then nothing can remove it
+  site.postgresId = made.db?.postgresId ?? null;
     site.host = made.host;
     site.url = made.url;
     store.sites.push(site);
