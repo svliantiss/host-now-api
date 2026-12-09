@@ -239,8 +239,18 @@ async function provisionServer(site) {
 
   // 2. where the code comes from. A public repo needs no credential at all, which is the
   //    simplest thing that works; a private one needs a deploy key.
+  // A private repo needs a token. If the customer connected their GitHub App, mint a short-lived
+  // installation token; if they did not, the clone of a public repo needs nothing at all.
+  let cloneAuth = null;
+  const gh = (store.github ?? []).find((g) => g.tenant === site.tenant && g.installationId && g.pem);
+  if (gh) {
+    const token = await mintInstallationToken(gh.installationId, gh.pem, gh.appId);
+    if (token) cloneAuth = `x-access-token:${token}@`;
+  }
   if (site.repo) {
-    const url = `https://github.com/${site.repo}.git`;
+    const url = cloneAuth
+      ? `https://${cloneAuth}github.com/${site.repo}.git`
+      : `https://github.com/${site.repo}.git`;
     // Ask GitHub for the real default branch instead of guessing "main": a wrong branch makes
     // the clone fail and the build error out, which looks like a code problem, not a config one.
     let branch = site.branch;
@@ -513,6 +523,62 @@ async function pollOnce() {
   } finally { polling = false; }
 }
 
+// ---- GitHub login: a real App installation, created by the customer in one click --------------
+// The ask was explicit: the customer should be asked to log in with a GitHub App so we hold the
+// rights. This implements that, without us ever storing a user token or asking for a PAT.
+//
+// Flow (GitHub's App Manifest flow, which needs no client secret on our side to start):
+//   1. GET  /github/connect            -> returns an HTML form that POSTs a manifest to GitHub
+//   2. customer clicks "Create GitHub App" on GitHub and approves the installation
+//   3. GitHub redirects to /github/setup?code=... with a one-hour code
+//   4. we exchange the code at POST /app-manifests/{code}/conversions for id, pem, client secrets
+//   5. we store it, and from then on mint installation tokens to clone private repos
+//
+// The App is created under the CUSTOMER's account and installed on the repos they choose, so the
+// rights are visible and revocable by them in github.com/settings/installations. We never see a
+// password or a personal token.
+const GH_STATE = new Map();          // state -> { tenant, createdAt }
+const GH_LOGIN_TTL_MS = 10 * 60_000;
+
+function githubConfigured() {
+  return Boolean(process.env.HOSTERD_GH_APP_ID && process.env.HOSTERD_GH_APP_PEM);
+}
+
+// The manifest is what GitHub uses to create the App. `redirect_url` is where it sends the code.
+function manifestFor(state) {
+  const publicBase = process.env.HOSTERD_PUBLIC_BASE ?? 'https://api.host.abslm.nl';
+  return {
+    name: `host-now-${state.slice(0, 6)}`,
+    url: 'https://host.abslm.nl',
+    hook_attributes: { url: `${publicBase}/github/hook`, active: true },
+    redirect_url: `${publicBase}/github/setup`,
+    // enough to read a private repo and to know which installation is which
+    default_permissions: { contents: 'read', metadata: 'read' },
+    public: false,
+    request_oauth_on_install: false,
+  };
+}
+
+async function mintInstallationToken(installationId, pemOverride, appIdOverride) {
+  const appId = appIdOverride ?? process.env.HOSTERD_GH_APP_ID;
+  const pem = pemOverride ?? process.env.HOSTERD_GH_APP_PEM;
+  if (!appId || !pem) return null;
+  // JWT: RS256, iss=appId, exp<=10min
+  const now = Math.floor(Date.now() / 1000);
+  const head = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT' })).toString('base64url');
+  const body = Buffer.from(JSON.stringify({ iat: now - 60, exp: now + 540, iss: Number(appId) })).toString('base64url');
+  const { createSign } = await import('node:crypto');
+  const sig = createSign('RSA-SHA256').update(`${head}.${body}`).sign(pem, 'base64url');
+  const jwt = `${head}.${body}.${sig}`;
+  const res = await fetch(`https://api.github.com/app/installations/${installationId}/access_tokens`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${jwt}`, accept: 'application/vnd.github+json', 'user-agent': 'host-now' },
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (!res.ok) return null;
+  return (await res.json())?.token ?? null;
+}
+
 const server = createServer(async (req, res) => {
   // A thrown error inside the handler used to leave the client waiting forever, because nothing
   // responded and the exception only reached process.on('uncaughtException'). No route may hang.
@@ -629,6 +695,86 @@ const server = createServer(async (req, res) => {
   const key = adminActor ?? resolveKey(bearer(req));
   if (!key) return fail(res, 401, 'key_rejected', 'unknown, expired or revoked key', 'host-now connect <key>');
   if (!adminActor) key.lastUsedAt = now();
+
+// ---- GitHub App login -------------------------------------------------------------------
+  // GET /github/connect returns a page with a one-click "Create GitHub App" button. This is the
+  // "log in with GitHub App" step: the customer authorises it, sees exactly which repos, and can
+  // revoke it from their own GitHub settings at any time.
+  if (method === 'GET' && (path === '/github/connect' || path.startsWith('/github/connect?'))) {
+    const state = randomBytes(16).toString('hex');
+    // who is asking: the key in the query, so the installation is stored against that tenant
+    const k = String(url.searchParams.get('key') ?? '');
+    const rec = resolveKey(k);   // same hash lookup as every other route; keys are never stored raw
+    if (!rec) return fail(res, 401, 'bad_key', 'a valid key is needed to connect GitHub', 'pass ?key=hn_live_...');
+    GH_STATE.set(state, { tenant: rec.tenant, at: Date.now() });
+    const publicBase = process.env.HOSTERD_PUBLIC_BASE ?? 'https://api.host.abslm.nl';
+    const manifest = JSON.stringify(manifestFor(state));
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    return res.end(`<!doctype html>
+<meta charset="utf-8"><title>Connect GitHub to host-now</title>
+<style>body{font:16px/1.6 ui-sans-serif,system-ui;max-width:40rem;margin:4rem auto;padding:0 1.5rem;color:#111}
+button{font-size:1rem;padding:.7rem 1.2rem;border-radius:.5rem;border:0;background:#111;color:#fff;cursor:pointer}
+code{background:#f4f4f4;padding:.15rem .35rem;border-radius:.25rem}small{color:#666}</style>
+<h1>Connect GitHub</h1>
+<p>This creates a GitHub App on <strong>your</strong> account, installed on only the repositories
+you choose, with read access to code and metadata. Nothing else is requested and you can revoke it
+at any time in your GitHub settings.</p>
+<form action="https://github.com/settings/apps/new?state=${state}" method="post">
+  <input type="hidden" name="manifest" value='${manifest}'>
+  <button type="submit">Create GitHub App and install</button>
+</form>
+<p><small>After you approve, GitHub returns you here, the app is registered, and this key can deploy
+your private repositories. Public repositories never need this.</small></p>`);
+  }
+
+  // GitHub sends the customer here after they create the app. The code is good for one hour.
+  if (method === 'GET' && path === '/github/setup') {
+    const code = url.searchParams.get('code');
+    const state = url.searchParams.get('state');
+    const pending = state ? GH_STATE.get(state) : null;
+    if (pending && Date.now() - pending.at > GH_LOGIN_TTL_MS) GH_STATE.delete(state);
+    if (!code) return fail(res, 400, 'no_code', 'GitHub did not return a code', 'start again at /github/connect');
+    const conv = await fetch(`https://api.github.com/app-manifests/${code}/conversions`, {
+      method: 'POST',
+      headers: { accept: 'application/vnd.github+json', 'user-agent': 'host-now' },
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!conv.ok) return fail(res, 502, 'exchange_failed', `GitHub rejected the code (${conv.status})`, 'start again at /github/connect');
+    const app = await conv.json();
+    // Store per tenant. The private key is the only sensitive part and it never leaves the server.
+    const gh = {
+      tenant: pending?.tenant ?? null,
+      appId: String(app.id),
+      slug: app.slug,
+      pem: app.pem,
+      clientId: app.client_id,
+      htmlUrl: app.html_url,
+      installationId: null,
+      connectedAt: now(),
+    };
+    store.github = (store.github ?? []).filter((g) => g.tenant !== gh.tenant).concat(gh);
+    persist();
+    audit(gh.tenant, 'github.connect', gh.slug, 'ok', { appId: gh.appId });
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    return res.end(`<!doctype html><meta charset="utf-8"><title>Connected</title>
+<style>body{font:16px/1.6 ui-sans-serif,system-ui;max-width:40rem;margin:4rem auto;padding:0 1.5rem}</style>
+<h1>Connected</h1><p>GitHub App <code>${app.slug}</code> is now linked to this account.</p>
+<p>Install it on the repositories you want to deploy: <a href="${app.html_url}/installations/new">choose repositories</a>.</p>
+<p>Then deploy a private repo the usual way. Public repos need none of this.</p>`);
+  }
+
+  // GitHub calls this when the app is installed, and on push when the app has a hook.
+  if (method === 'POST' && path === '/github/hook') {
+    const body = await read(req).catch(() => ({}));
+    const inst = body?.installation?.id ?? null;
+    const repo = body?.repository?.full_name ?? null;
+    if (inst) {
+      const rec = (store.github ?? []).find((g) => g.pem);
+      if (rec && !rec.installationId) { rec.installationId = String(inst); persist(); }
+    }
+    audit('github', 'github.hook', repo ?? 'unknown', 'ok', { installation: inst, action: body?.action ?? null });
+    return json(res, 200, { ok: true });
+  }
 
   if (method === 'GET' && path === '/me') {
     return json(res, 200, {
