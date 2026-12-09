@@ -32,7 +32,7 @@ const ANON_ON = process.env.HOSTERD_ANON === '1';
 const anonHits = new Map(); // ip -> [timestamps]
 
 // ---- store ---------------------------------------------------------------
-function blank() { return { version: 1, tenants: [], keys: [], sites: [], audit: [], github: [], githubApp: null }; }
+function blank() { return { version: 1, tenants: [], keys: [], sites: [], audit: [], github: [], githubApp: null, stateSecret: null }; }
 if (!process.env.DATABASE_URL) { console.error('FATAL: DATABASE_URL is required'); process.exit(1); }
 const pool = new pg.Pool({
   connectionString: process.env.DATABASE_URL,
@@ -251,7 +251,7 @@ async function provisionServer(site) {
   // installation token; if they did not, the clone of a public repo needs nothing at all.
   let cloneAuth = null;
   const gh = (store.github ?? []).find((g) => g.tenant === site.tenant && g.installationId);
-  const ghApp = store.githubApp;
+  const ghApp = operatorApp();
   if (gh && ghApp?.pem) {
     const token = await mintInstallationToken(gh.installationId, ghApp.pem, ghApp.appId);
     if (token) cloneAuth = `x-access-token:${token}@`;
@@ -542,64 +542,6 @@ async function pollOnce() {
   } finally { polling = false; }
 }
 
-// ---- GitHub login: a real App installation, created by the customer in one click --------------
-// The ask was explicit: the customer should be asked to log in with a GitHub App so we hold the
-// rights. This implements that, without us ever storing a user token or asking for a PAT.
-//
-// Flow (GitHub's App Manifest flow, which needs no client secret on our side to start):
-//   1. GET  /github/connect            -> returns an HTML form that POSTs a manifest to GitHub
-//   2. customer clicks "Create GitHub App" on GitHub and approves the installation
-//   3. GitHub redirects to /github/setup?code=... with a one-hour code
-//   4. we exchange the code at POST /app-manifests/{code}/conversions for id, pem, client secrets
-//   5. we store it, and from then on mint installation tokens to clone private repos
-//
-// The App is created under the CUSTOMER's account and installed on the repos they choose, so the
-// rights are visible and revocable by them in github.com/settings/installations. We never see a
-// password or a personal token.
-const GH_STATE = new Map();          // state -> { tenant, createdAt }
-const GH_LOGIN_TTL_MS = 10 * 60_000;
-
-function githubConfigured() {
-  return Boolean(process.env.HOSTERD_GH_APP_ID && process.env.HOSTERD_GH_APP_PEM);
-}
-
-// The manifest is what GitHub uses to create the App. `redirect_url` is where it sends the code.
-function manifestFor(state) {
-  const publicBase = process.env.HOSTERD_PUBLIC_BASE ?? 'https://api.host.abslm.nl';
-  return {
-    name: `host-now-${state.slice(0, 6)}`,
-    url: 'https://host.abslm.nl',
-    hook_attributes: { url: `${publicBase}/github/hook`, active: true },
-    redirect_url: `${publicBase}/github/setup`,
-  // after the app is installed GitHub returns here with installation_id; without setup_url
-  // that id is never delivered and tokens can never be minted.
-  setup_url: `${publicBase}/github/setup`,
-    // enough to read a private repo and to know which installation is which
-    default_permissions: { contents: 'read', metadata: 'read' },
-    public: false,
-    request_oauth_on_install: false,
-  };
-}
-
-async function mintInstallationToken(installationId, pemOverride, appIdOverride) {
-  const appId = appIdOverride ?? process.env.HOSTERD_GH_APP_ID;
-  const pem = pemOverride ?? process.env.HOSTERD_GH_APP_PEM;
-  if (!appId || !pem) return null;
-  // JWT: RS256, iss=appId, exp<=10min
-  const now = Math.floor(Date.now() / 1000);
-  const head = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT' })).toString('base64url');
-  const body = Buffer.from(JSON.stringify({ iat: now - 60, exp: now + 540, iss: Number(appId) })).toString('base64url');
-  const sig = createSign('RSA-SHA256').update(`${head}.${body}`).sign(pem, 'base64url');
-  const jwt = `${head}.${body}.${sig}`;
-  const res = await fetch(`https://api.github.com/app/installations/${installationId}/access_tokens`, {
-    method: 'POST',
-    headers: { authorization: `Bearer ${jwt}`, accept: 'application/vnd.github+json', 'user-agent': 'host-now' },
-    signal: AbortSignal.timeout(10_000),
-  });
-  if (!res.ok) return null;
-  return (await res.json())?.token ?? null;
-}
-
 const server = createServer(async (req, res) => {
   // A thrown error inside the handler used to leave the client waiting forever, because nothing
   // responded and the exception only reached process.on('uncaughtException'). No route may hang.
@@ -719,11 +661,46 @@ const server = createServer(async (req, res) => {
 //
 // GitHub's App Manifest flow is the only way to create an App and it is browser-only by GitHub's
 // design, so it runs once at /github/app/new and the result is stored as store.githubApp.
-const GH_STATE = new Map();                 // state -> { tenant, at }
-const GH_STATE_TTL_MS = 15 * 60_000;
+// `state` is signed, not stored in memory. Two reasons, both found by it breaking:
+//   1. the browser callback carries no x-hosterd-admin header, so the signature is the only thing
+//      that can prove the operator started a registration;
+//   2. an in-memory map is lost on the redeploy that inevitably happens between clicking the button
+//      and GitHub calling back.
+function ghStateSecret() {
+  if (ADMIN) return ADMIN;
+  if (MASTER) return MASTER;
+  if (!store.stateSecret) { store.stateSecret = randomBytes(32).toString('hex'); persist(); }
+  return store.stateSecret;
+}
+function makeState(tenant) {
+  const rand = randomBytes(9).toString('base64url');
+  const body = `${Buffer.from(tenant).toString('base64url')}.${rand}`;
+  const sig = createHmac('sha256', ghStateSecret()).update(body).digest('base64url').slice(0, 24);
+  return `${body}.${sig}`;
+}
+function readState(state) {
+  const parts = String(state ?? '').split('.');
+  if (parts.length !== 3) return null;
+  const body = `${parts[0]}.${parts[1]}`;
+  const want = createHmac('sha256', ghStateSecret()).update(body).digest('base64url').slice(0, 24);
+  const a = Buffer.from(parts[2]); const b = Buffer.from(want);
+  if (a.length !== b.length || !timingSafeEqual(a, b)) return null;
+  try { return Buffer.from(parts[0], 'base64url').toString(); } catch { return null; }
+}
 
 const ghPublicBase = () => process.env.HOSTERD_PUBLIC_BASE ?? 'https://api.host.abslm.nl';
-const operatorApp = () => store.githubApp ?? null;
+// Two ways to have an App: registered through the manifest above, or configured directly from the
+// App's settings page. The second exists so an App that already exists (or whose manifest callback
+// failed) is still usable by setting HOSTERD_GH_APP_ID / _PEM / _SLUG.
+const operatorApp = () => store.githubApp ?? (
+  process.env.HOSTERD_GH_APP_ID && process.env.HOSTERD_GH_APP_PEM
+    ? {
+        appId: process.env.HOSTERD_GH_APP_ID,
+        pem: process.env.HOSTERD_GH_APP_PEM,
+        slug: process.env.HOSTERD_GH_APP_SLUG ?? 'host-now',
+      }
+    : null
+);
 
 function ghManifest() {
   const base = ghPublicBase();
@@ -775,8 +752,7 @@ if (method === 'GET' && path === '/github/app/new') {
   const qAdmin = String(url.searchParams.get('admin') ?? '');
   const okAdmin = isAdmin || (ADMIN && qAdmin === ADMIN);
   if (!okAdmin) return fail(res, 401, 'admin_required', 'operator only: this registers the shared App', 'append ?admin=<HOSTERD_ADMIN_KEY>');
-  const state = randomBytes(16).toString('hex');
-  GH_STATE.set(state, { tenant: '*app*', at: Date.now() });
+  const state = makeState('*app*');   // signature is what proves this came from the operator
   res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
   return res.end(ghPage('Register the host-now GitHub App', `
 <h1>Register the host-now GitHub App</h1>
@@ -798,8 +774,7 @@ if (method === 'GET' && (path === '/github/connect' || path.startsWith('/github/
     return fail(res, 503, 'no_app', 'the operator has not registered the GitHub App yet',
       'an operator runs GET /github/app/new once');
   }
-  const state = randomBytes(16).toString('hex');
-  GH_STATE.set(state, { tenant: rec.tenant, at: Date.now() });
+  const state = makeState(rec.tenant);
   // Straight to GitHub's own install screen, scoped to this customer's account.
   res.writeHead(302, { location: `https://github.com/apps/${app.slug}/installations/new?state=${state}` });
   return res.end();
@@ -811,13 +786,15 @@ if (method === 'GET' && path === '/github/setup') {
   const code = url.searchParams.get('code');
   const state = url.searchParams.get('state');
   const installationId = url.searchParams.get('installation_id');
-  const pending = state ? GH_STATE.get(state) : null;
-  if (pending && Date.now() - pending.at > GH_STATE_TTL_MS) { GH_STATE.delete(state); }
-  const fresh = state ? GH_STATE.get(state) : null;
+  // The signature proves we minted this state, and the tenant inside it says who started the flow.
+  const fromState = readState(state);
 
   if (code) {
     // Operator finished registering the App. Exchange the one-hour code for the real credentials.
-    if (!isAdmin && pending?.tenant !== '*app*') return fail(res, 401, 'admin_required', 'only the operator may register the App');
+    // The browser cannot send an admin header, so the signed '*app*' state is the authorisation.
+    if (!isAdmin && fromState !== '*app*')
+      return fail(res, 401, 'admin_required', 'only the operator may register the App',
+        'open /github/app/new?admin=<HOSTERD_ADMIN_KEY> and click the button there');
     const conv = await fetch(`https://api.github.com/app-manifests/${code}/conversions`, {
       method: 'POST',
       headers: { accept: 'application/vnd.github+json', 'user-agent': 'host-now' },
@@ -843,7 +820,7 @@ if (method === 'GET' && path === '/github/setup') {
 
   if (installationId) {
     // A customer installed the App. This is the grant; store it against their tenant.
-    const tenant = fresh?.tenant && fresh.tenant !== '*app*' ? fresh.tenant : null;
+    const tenant = fromState && fromState !== '*app*' ? fromState : null;
     if (!tenant) return fail(res, 400, 'no_state', 'installation arrived without a state, so it cannot be tied to a tenant', 'start again at /github/connect');
     store.github = (store.github ?? []).filter((g) => g.tenant !== tenant);
     store.github.push({ tenant, installationId: String(installationId), connectedAt: now() });
