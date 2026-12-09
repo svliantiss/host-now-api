@@ -708,7 +708,10 @@ const operatorApp = () => store.githubApp ?? (
 function ghManifest() {
   const base = ghPublicBase();
   return {
-    name: 'host-now',
+    // GitHub App names are globally unique. `host-now` was taken by an earlier half-finished
+    // registration, and reusing it fails at GitHub's form with no useful message, so the default
+    // is a distinct name and the operator can override it.
+    name: process.env.HOSTERD_GH_APP_NAME ?? 'host-now-hosting',
     url: 'https://host.abslm.nl',
     hook_attributes: { url: `${base}/github/hook`, active: true },
     redirect_url: `${base}/github/setup`,
