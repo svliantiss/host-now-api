@@ -179,6 +179,78 @@ function planFor(site) {
 }
 
 
+
+// ---- live: provision a real container on the origin host -------------------------------
+// These are the exact calls that were proved by hand against this Dokploy before being
+// written down: create the app, bind the repo, force a Dockerfile build, attach the
+// hostname, deploy. Every call takes a field the API is strict about, so the shapes below
+// are not guesses.
+async function provisionServer(site) {
+  const token = process.env.HOSTERD_DOKPLOY_TOKEN;
+  const envId = process.env.HOSTERD_DOKPLOY_ENV_ID;
+  if (!token) return { ok: false, reason: 'no dokploy credentials configured' };
+  if (!envId) return { ok: false, reason: 'HOSTERD_DOKPLOY_ENV_ID is not set' };
+  const base = process.env.HOSTERD_DOKPLOY_API ?? 'https://dp.abslm.nl/api';
+  const steps = [];
+  const call = async (path, body) => {
+    const res = await fetch(base + path, {
+      method: 'POST',
+      headers: { 'x-api-key': token, 'content-type': 'application/json' },
+      body: JSON.stringify(body ?? {}),
+    });
+    const text = await res.text();
+    let parsed = {};
+    try { parsed = text ? JSON.parse(text) : {}; } catch { parsed = { raw: text.slice(0, 200) }; }
+    return { status: res.status, body: parsed };
+  };
+
+  // 1. the application itself
+  const made = await call('/application.create', { name: site.name, appName: site.name, environmentId: envId });
+  const appId = made.body?.applicationId;
+  if (!appId) return { ok: false, reason: `application.create: ${made.body?.message ?? made.status}`, steps };
+  steps.push('application.create');
+
+  // 2. where the code comes from. A public repo needs no credential at all, which is the
+  //    simplest thing that works; a private one needs a deploy key.
+  if (site.repo) {
+    const url = `https://github.com/${site.repo}.git`;
+    const git = await call('/application.saveGitProvider', {
+      applicationId: appId, customGitUrl: url, customGitBranch: site.branch ?? 'main',
+      customGitBuildPath: '/', watchPaths: [],
+    });
+    steps.push(`saveGitProvider:${git.status}`);
+  }
+
+  // 3. build it as a Dockerfile. The API rejects the call without these four fields even
+  //    though only buildType matters.
+  const build = await call('/application.saveBuildType', {
+    applicationId: appId, buildType: 'dockerfile', dockerfile: 'Dockerfile',
+    dockerContextPath: '.', dockerBuildStage: '', herokuVersion: '', railpackVersion: '',
+  });
+  steps.push(`saveBuildType:${build.status}`);
+
+  // 4. a port for the container to listen on and be reached at
+  await call('/application.saveEnvironment', {
+    applicationId: appId, env: site.env ? Object.entries(site.env).map(([k, v]) => `${k}=${v}`).join('\n') : '',
+    buildArgs: '', buildSecrets: '', createEnvFile: true,
+  });
+  steps.push('saveEnvironment');
+
+  // 5. the hostname, with a certificate
+  const host = site.host ?? `${site.name}.host.abslm.nl`;
+  const dom = await call('/domain.create', {
+    applicationId: appId, host, port: site.port ?? 3000, https: true,
+    certificateType: 'letsencrypt', domainType: 'application', path: '/',
+  });
+  steps.push(`domain.create:${dom.status}`);
+
+  // 6. build and start
+  const dep = await call('/application.deploy', { applicationId: appId });
+  steps.push(`application.deploy:${dep.status}`);
+
+  return { ok: true, appId, host, url: `https://${host}`, steps };
+}
+
 // ---- static files: scanned, stored, served, never executed ----------------
 const EXT = new Set(['.html','.htm','.css','.js','.mjs','.json','.svg','.png','.jpg','.jpeg','.webp','.gif','.ico','.woff','.woff2','.ttf','.txt','.md','.map','.webmanifest']);
 const TEXT = new Set(['.html','.htm','.css','.js','.mjs','.json','.svg','.txt','.md','.webmanifest']);
@@ -475,7 +547,26 @@ const RESERVED = new Set([
       audit(key.id, 'site.plan', name, 'ok', { steps: plan.steps.length });
       return json(res, 201, { site, plan });
     }
-    return fail(res, 501, 'not_wired', 'live deploys are not wired yet; unset HOSTERD_LIVE to get a plan', 'hosterd live adapter is the next commit');
+    // A server deploy provisions a real container on the origin host. If Dokploy is not
+    // configured we say so plainly rather than returning a plan that looks like progress.
+    if (wantsStatic) {
+      store.sites.push(site);
+      audit(key.id, 'site.create', name, 'ok', { kind: 'static', steps: plan.steps.length });
+      return json(res, 201, { site, plan });
+    }
+    const made = await provisionServer(site);
+    if (!made.ok) {
+      audit(key.id, 'site.fail', name, 'failed', { reason: made.reason });
+      return fail(res, 502, 'provision_failed', made.reason, 'nothing was created; fix the origin credentials and retry');
+    }
+    site.state = 'deploying';
+    site.appId = made.appId;
+    site.host = made.host;
+    site.url = made.url;
+    store.sites.push(site);
+    persist();
+    audit(key.id, 'site.create', name, 'ok', { kind: 'server', appId: made.appId });
+    return json(res, 201, { site, deploy: made });
   }
 
   if (method === 'POST' && path === '/republish') {
