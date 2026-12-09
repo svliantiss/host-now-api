@@ -707,6 +707,10 @@ const RESERVED = new Set([
     const i = store.sites.findIndex((s) => s.name === one[1] && (can(key, 'keys:admin') || s.tenant === key.tenant));
     if (i < 0) return fail(res, 404, 'no_site', 'unknown site', 'host-now status');
     const [gone] = store.sites.splice(i, 1);
+    // Deleting a server site must delete the container and database with it, or the
+    // hostname stays claimed by an app nothing references and the next site with the
+    // same name puts two backends behind one router.
+    const torn = gone.kind === 'server' ? await teardownServer(gone) : null;
     try { rmSync(join(SITES_DIR(), gone.name), { recursive: true, force: true }); } catch { /* already gone */ }
     await dropFilesDb(gone.name);
     const o = process.env.HOSTERD_STATIC_ORIGIN, ot = process.env.HOSTERD_STATIC_TOKEN;
@@ -828,6 +832,10 @@ const RESERVED = new Set([
     const i = store.sites.findIndex((s) => s.name === one[1] && (can(key, 'keys:admin') || s.tenant === key.tenant));
     if (i < 0) return fail(res, 404, 'no_site', 'unknown site');
     const [gone] = store.sites.splice(i, 1);
+    // Deleting a server site must delete the container and database with it, or the
+    // hostname stays claimed by an app nothing references and the next site with the
+    // same name puts two backends behind one router.
+    const torn = gone.kind === 'server' ? await teardownServer(gone) : null;
     persist();
     audit(key.id, 'site.delete', gone.name, 'ok');
     return json(res, 200, gone);
