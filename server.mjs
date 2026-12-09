@@ -59,7 +59,10 @@ mkdirSync(join(HOME, 'sites'), { recursive: true });
 
 let chain = Promise.resolve();
 const persist = () => {
-  const snapshot = JSON.stringify({ tenants: store.tenants, keys: store.keys, sites: store.sites });
+  // Persist the WHOLE store. This listed only tenants/keys/sites, so github and githubApp were
+  // dropped on every redeploy: the App registration reported success, then silently vanished and
+  // /github/connect went back to 503. Anything added to blank() must survive the same way.
+  const snapshot = JSON.stringify(store);
   chain = chain
     .then(() => pool.query('INSERT INTO host_now_state (id, doc) VALUES (1, $1::jsonb) ON CONFLICT (id) DO UPDATE SET doc = $1::jsonb', [snapshot]))
     .catch((err) => console.error('persist failed:', err.message));
