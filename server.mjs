@@ -770,7 +770,11 @@ ${bodyHtml}`;
 
 // Operator, once: register the App that every customer will install.
 if (method === 'GET' && path === '/github/app/new') {
-  if (!isAdmin) return fail(res, 401, 'admin_required', 'operator only: this registers the shared App');
+  // A browser cannot send the x-hosterd-admin header, so this one route also accepts the admin key
+  // as a query parameter. It registers an App; it does not expose tenant data.
+  const qAdmin = String(url.searchParams.get('admin') ?? '');
+  const okAdmin = isAdmin || (ADMIN && qAdmin === ADMIN);
+  if (!okAdmin) return fail(res, 401, 'admin_required', 'operator only: this registers the shared App', 'append ?admin=<HOSTERD_ADMIN_KEY>');
   const state = randomBytes(16).toString('hex');
   GH_STATE.set(state, { tenant: '*app*', at: Date.now() });
   res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
