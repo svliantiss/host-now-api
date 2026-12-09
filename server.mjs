@@ -214,11 +214,25 @@ async function provisionServer(site) {
   //    simplest thing that works; a private one needs a deploy key.
   if (site.repo) {
     const url = `https://github.com/${site.repo}.git`;
+    // Ask GitHub for the real default branch instead of guessing "main": a wrong branch makes
+    // the clone fail and the build error out, which looks like a code problem, not a config one.
+    let branch = site.branch;
+    if (!branch) {
+      try {
+        const res = await fetch(`https://api.github.com/repos/${site.repo}`, {
+          headers: { accept: 'application/vnd.github+json', 'user-agent': 'host-now' },
+          signal: AbortSignal.timeout(6_000),
+        });
+        if (res.ok) branch = (await res.json())?.default_branch ?? null;
+      } catch { /* fall through to the retry below */ }
+    }
+    branch = branch ?? 'main';
     const git = await call('/application.saveGitProvider', {
-      applicationId: appId, customGitUrl: url, customGitBranch: site.branch ?? 'main',
+      applicationId: appId, customGitUrl: url, customGitBranch: branch,
       customGitBuildPath: '/', watchPaths: [],
     });
-    steps.push(`saveGitProvider:${git.status}`);
+    steps.push(`saveGitProvider:${git.status}:${branch}`);
+    site.branch = branch;
   }
 
   // 3. build it as a Dockerfile. The API rejects the call without these four fields even
@@ -531,7 +545,9 @@ const RESERVED = new Set([
 
     const site = {
       name, tenant: key.tenant, kind: wantsStatic ? 'static' : 'server',
-      repo: wantsStatic ? null : (body.repo ?? null), branch: body.branch ?? 'main',
+      // Branch is NOT assumed: half our repos are master, half main. The caller passes it,
+      // and provisionServer retries the other name if the clone fails.
+      repo: wantsStatic ? null : (body.repo ?? null), branch: body.branch ?? null,
       port: wantsStatic ? null : Number(body.port ?? 3000),
       // A database must be asked for. Defaulting to true provisioned Postgres for
       // every site, including ones that only ever serve files.
