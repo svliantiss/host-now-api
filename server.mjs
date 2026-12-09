@@ -791,15 +791,16 @@ if (method === 'POST' && path === '/github/hook') {
     if (rec && !rec.installationId) { rec.installationId = String(inst); persist(); }
   }
 
+  audit('github', 'github.hook', repo ?? 'unknown', 'ok', { installation: inst, action: body?.action ?? null });
+  return json(res, 200, { ok: true });
+}
+
   // everything below needs a tenant key, or the admin header (which reads everything)
   const adminActor = isAdmin ? { id: 'admin', tenant: '*', scopes: [...SCOPES], expiresAt: null } : null;
   const key = adminActor ?? resolveKey(bearer(req));
   if (!key) return fail(res, 401, 'key_rejected', 'unknown, expired or revoked key', 'host-now connect <key>');
   if (!adminActor) key.lastUsedAt = now();
 
-    audit('github', 'github.hook', repo ?? 'unknown', 'ok', { installation: inst, action: body?.action ?? null });
-    return json(res, 200, { ok: true });
-  }
 
   if (method === 'GET' && path === '/me') {
     return json(res, 200, {
