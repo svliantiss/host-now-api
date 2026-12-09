@@ -268,7 +268,39 @@ async function provisionServer(site) {
   const dep = await call('/application.deploy', { applicationId: appId });
   steps.push(`application.deploy:${dep.status}`);
 
-  return { ok: true, appId, host, url: `https://${host}`, steps };
+  // 7. a database, when asked for. It lives on the same Docker network, so the application
+  //    reaches it by container name. It is NOT published to the internet: the box only
+  //    accepts 22/80/443 from outside, so a port on 5432 would be filtered anyway. Saying
+  //    "here is your URL" while it is unreachable from their laptop would be a lie.
+  let db = null;
+  if (site.db) {
+    const password = randomBytes(18).toString('base64url');
+    const madeDb = await call('/postgres.create', {
+      name: `${site.name}-db`, appName: `${site.name}-db`,
+      databaseName: site.name.replace(/-/g, '_'), databaseUser: 'app',
+      databasePassword: password, environmentId: envId,
+    });
+    if (madeDb.body?.postgresId) {
+      await call('/postgres.deploy', { postgresId: madeDb.body.postgresId });
+      db = {
+        postgresId: madeDb.body.postgresId,
+        containerHost: madeDb.body.appName,
+        port: 5432,
+        database: madeDb.body.databaseName,
+        user: madeDb.body.databaseUser,
+        password,
+        // what the app should put in DATABASE_URL
+        internalUrl: `postgresql://${madeDb.body.databaseUser}:${password}@${madeDb.body.appName}:5432/${madeDb.body.databaseName}`,
+        externalUrl: null,
+        externalNote: 'not reachable from outside the host: ports other than 22/80/443 are filtered.',
+      };
+      steps.push('postgres.create');
+    } else {
+      steps.push(`postgres.create:${madeDb.status}`);
+    }
+  }
+
+  return { ok: true, appId, host, url: `https://${host}`, db, steps };
 }
 
 // ---- static files: scanned, stored, served, never executed ----------------
