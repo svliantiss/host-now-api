@@ -690,27 +690,21 @@ const server = createServer(async (req, res) => {
     return json(res, 200, { tenant: rec.tenant, scopes: rec.scopes, expiresAt: rec.expiresAt, id: rec.id });
   }
 
-  // everything below needs a tenant key, or the admin header (which reads everything)
-  const adminActor = isAdmin ? { id: 'admin', tenant: '*', scopes: [...SCOPES], expiresAt: null } : null;
-  const key = adminActor ?? resolveKey(bearer(req));
-  if (!key) return fail(res, 401, 'key_rejected', 'unknown, expired or revoked key', 'host-now connect <key>');
-  if (!adminActor) key.lastUsedAt = now();
-
 // ---- GitHub App login -------------------------------------------------------------------
-  // GET /github/connect returns a page with a one-click "Create GitHub App" button. This is the
-  // "log in with GitHub App" step: the customer authorises it, sees exactly which repos, and can
-  // revoke it from their own GitHub settings at any time.
-  if (method === 'GET' && (path === '/github/connect' || path.startsWith('/github/connect?'))) {
-    const state = randomBytes(16).toString('hex');
-    // who is asking: the key in the query, so the installation is stored against that tenant
-    const k = String(url.searchParams.get('key') ?? '');
-    const rec = resolveKey(k);   // same hash lookup as every other route; keys are never stored raw
-    if (!rec) return fail(res, 401, 'bad_key', 'a valid key is needed to connect GitHub', 'pass ?key=hn_live_...');
-    GH_STATE.set(state, { tenant: rec.tenant, at: Date.now() });
-    const publicBase = process.env.HOSTERD_PUBLIC_BASE ?? 'https://api.host.abslm.nl';
-    const manifest = JSON.stringify(manifestFor(state));
-    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-    return res.end(`<!doctype html>
+// GET /github/connect returns a page with a one-click "Create GitHub App" button. This is the
+// "log in with GitHub App" step: the customer authorises it, sees exactly which repos, and can
+// revoke it from their own GitHub settings at any time.
+if (method === 'GET' && (path === '/github/connect' || path.startsWith('/github/connect?'))) {
+  const state = randomBytes(16).toString('hex');
+  // who is asking: the key in the query, so the installation is stored against that tenant
+  const k = String(url.searchParams.get('key') ?? '');
+  const rec = resolveKey(k);   // same hash lookup as every other route; keys are never stored raw
+  if (!rec) return fail(res, 401, 'bad_key', 'a valid key is needed to connect GitHub', 'pass ?key=hn_live_...');
+  GH_STATE.set(state, { tenant: rec.tenant, at: Date.now() });
+  const publicBase = process.env.HOSTERD_PUBLIC_BASE ?? 'https://api.host.abslm.nl';
+  const manifest = JSON.stringify(manifestFor(state));
+  res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+  return res.end(`<!doctype html>
 <meta charset="utf-8"><title>Connect GitHub to host-now</title>
 <style>body{font:16px/1.6 ui-sans-serif,system-ui;max-width:40rem;margin:4rem auto;padding:0 1.5rem;color:#111}
 button{font-size:1rem;padding:.7rem 1.2rem;border-radius:.5rem;border:0;background:#111;color:#fff;cursor:pointer}
@@ -720,58 +714,65 @@ code{background:#f4f4f4;padding:.15rem .35rem;border-radius:.25rem}small{color:#
 you choose, with read access to code and metadata. Nothing else is requested and you can revoke it
 at any time in your GitHub settings.</p>
 <form action="https://github.com/settings/apps/new?state=${state}" method="post">
-  <input type="hidden" name="manifest" value='${manifest}'>
-  <button type="submit">Create GitHub App and install</button>
+<input type="hidden" name="manifest" value='${manifest}'>
+<button type="submit">Create GitHub App and install</button>
 </form>
 <p><small>After you approve, GitHub returns you here, the app is registered, and this key can deploy
 your private repositories. Public repositories never need this.</small></p>`);
-  }
+}
 
-  // GitHub sends the customer here after they create the app. The code is good for one hour.
-  if (method === 'GET' && path === '/github/setup') {
-    const code = url.searchParams.get('code');
-    const state = url.searchParams.get('state');
-    const pending = state ? GH_STATE.get(state) : null;
-    if (pending && Date.now() - pending.at > GH_LOGIN_TTL_MS) GH_STATE.delete(state);
-    if (!code) return fail(res, 400, 'no_code', 'GitHub did not return a code', 'start again at /github/connect');
-    const conv = await fetch(`https://api.github.com/app-manifests/${code}/conversions`, {
-      method: 'POST',
-      headers: { accept: 'application/vnd.github+json', 'user-agent': 'host-now' },
-      signal: AbortSignal.timeout(15_000),
-    });
-    if (!conv.ok) return fail(res, 502, 'exchange_failed', `GitHub rejected the code (${conv.status})`, 'start again at /github/connect');
-    const app = await conv.json();
-    // Store per tenant. The private key is the only sensitive part and it never leaves the server.
-    const gh = {
-      tenant: pending?.tenant ?? null,
-      appId: String(app.id),
-      slug: app.slug,
-      pem: app.pem,
-      clientId: app.client_id,
-      htmlUrl: app.html_url,
-      installationId: null,
-      connectedAt: now(),
-    };
-    store.github = (store.github ?? []).filter((g) => g.tenant !== gh.tenant).concat(gh);
-    persist();
-    audit(gh.tenant, 'github.connect', gh.slug, 'ok', { appId: gh.appId });
-    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-    return res.end(`<!doctype html><meta charset="utf-8"><title>Connected</title>
+// GitHub sends the customer here after they create the app. The code is good for one hour.
+if (method === 'GET' && path === '/github/setup') {
+  const code = url.searchParams.get('code');
+  const state = url.searchParams.get('state');
+  const pending = state ? GH_STATE.get(state) : null;
+  if (pending && Date.now() - pending.at > GH_LOGIN_TTL_MS) GH_STATE.delete(state);
+  if (!code) return fail(res, 400, 'no_code', 'GitHub did not return a code', 'start again at /github/connect');
+  const conv = await fetch(`https://api.github.com/app-manifests/${code}/conversions`, {
+    method: 'POST',
+    headers: { accept: 'application/vnd.github+json', 'user-agent': 'host-now' },
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (!conv.ok) return fail(res, 502, 'exchange_failed', `GitHub rejected the code (${conv.status})`, 'start again at /github/connect');
+  const app = await conv.json();
+  // Store per tenant. The private key is the only sensitive part and it never leaves the server.
+  const gh = {
+    tenant: pending?.tenant ?? null,
+    appId: String(app.id),
+    slug: app.slug,
+    pem: app.pem,
+    clientId: app.client_id,
+    htmlUrl: app.html_url,
+    installationId: null,
+    connectedAt: now(),
+  };
+  store.github = (store.github ?? []).filter((g) => g.tenant !== gh.tenant).concat(gh);
+  persist();
+  audit(gh.tenant, 'github.connect', gh.slug, 'ok', { appId: gh.appId });
+  res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+  return res.end(`<!doctype html><meta charset="utf-8"><title>Connected</title>
 <style>body{font:16px/1.6 ui-sans-serif,system-ui;max-width:40rem;margin:4rem auto;padding:0 1.5rem}</style>
 <h1>Connected</h1><p>GitHub App <code>${app.slug}</code> is now linked to this account.</p>
 <p>Install it on the repositories you want to deploy: <a href="${app.html_url}/installations/new">choose repositories</a>.</p>
 <p>Then deploy a private repo the usual way. Public repos need none of this.</p>`);
+}
+
+// GitHub calls this when the app is installed, and on push when the app has a hook.
+if (method === 'POST' && path === '/github/hook') {
+  const body = await read(req).catch(() => ({}));
+  const inst = body?.installation?.id ?? null;
+  const repo = body?.repository?.full_name ?? null;
+  if (inst) {
+    const rec = (store.github ?? []).find((g) => g.pem);
+    if (rec && !rec.installationId) { rec.installationId = String(inst); persist(); }
   }
 
-  // GitHub calls this when the app is installed, and on push when the app has a hook.
-  if (method === 'POST' && path === '/github/hook') {
-    const body = await read(req).catch(() => ({}));
-    const inst = body?.installation?.id ?? null;
-    const repo = body?.repository?.full_name ?? null;
-    if (inst) {
-      const rec = (store.github ?? []).find((g) => g.pem);
-      if (rec && !rec.installationId) { rec.installationId = String(inst); persist(); }
-    }
+  // everything below needs a tenant key, or the admin header (which reads everything)
+  const adminActor = isAdmin ? { id: 'admin', tenant: '*', scopes: [...SCOPES], expiresAt: null } : null;
+  const key = adminActor ?? resolveKey(bearer(req));
+  if (!key) return fail(res, 401, 'key_rejected', 'unknown, expired or revoked key', 'host-now connect <key>');
+  if (!adminActor) key.lastUsedAt = now();
+
     audit('github', 'github.hook', repo ?? 'unknown', 'ok', { installation: inst, action: body?.action ?? null });
     return json(res, 200, { ok: true });
   }
