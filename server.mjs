@@ -445,6 +445,74 @@ const sweep = () => {
 };
 setInterval(sweep, 60_000).unref?.();
 
+// ---- push to deploy, without asking for any GitHub rights -------------------------------
+// A webhook would need the repository's owner to grant us an app installation, which is exactly
+// the "we get the rights" step that makes a customer suspicious, and Dokploy's own webhook is
+// broken on this host anyway ("Github Installation not found").
+//
+// So we poll instead. Every public repo exposes its default-branch HEAD over plain HTTPS, no
+// credential, no installation, nothing granted. When the sha changes we redeploy. The customer
+// gets what they actually asked for: push from any machine, the site updates, and nobody had to
+// hand over access to their account.
+const POLL_MS = Number(process.env.HOSTERD_POLL_MS ?? 60_000);
+const GH_TOKEN = process.env.HOSTERD_GH_TOKEN ?? null;   // raises 60/hr to 5000/hr; optional
+
+async function headSha(repo, branch) {
+  try {
+    const res = await fetch(`https://api.github.com/repos/${repo}/commits/${encodeURIComponent(branch)}`, {
+      headers: {
+        accept: 'application/vnd.github+json',
+        'user-agent': 'host-now',
+        ...(GH_TOKEN ? { authorization: `Bearer ${GH_TOKEN}` } : {}),
+      },
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!res.ok) return null;
+    return (await res.json())?.sha ?? null;
+  } catch { return null; }
+}
+
+async function redeploy(site) {
+  const token = process.env.HOSTERD_DOKPLOY_TOKEN;
+  if (!token || !site.appId) return { ok: false, reason: 'no credentials or no appId' };
+  const base = process.env.HOSTERD_DOKPLOY_API ?? 'https://dp.abslm.nl/api';
+  try {
+    const res = await fetch(base + '/application.deploy', {
+      method: 'POST',
+      headers: { 'x-api-key': token, 'content-type': 'application/json' },
+      body: JSON.stringify({ applicationId: site.appId }),
+      signal: AbortSignal.timeout(30_000),
+    });
+    return { ok: res.ok, status: res.status };
+  } catch (err) { return { ok: false, reason: err.message }; }
+}
+
+let polling = false;
+async function pollOnce() {
+  if (polling) return;          // a slow poll must not stack up
+  polling = true;
+  try {
+    const watched = store.sites.filter((s) => s.kind === 'server' && s.repo && s.appId && s.state !== 'stopped');
+    for (const site of watched) {
+      const branch = site.branch ?? 'main';
+      const sha = await headSha(site.repo, branch);
+      if (!sha) continue;
+      if (!site.commit) { site.commit = sha; continue; }   // first sighting is the baseline
+      if (sha === site.commit) continue;
+      const from = site.commit.slice(0, 7), to = sha.slice(0, 7);
+      site.commit = sha;
+      site.lastPushAt = now();
+      const out = await redeploy(site);
+      site.lastDeploy = { at: now(), from, to, ok: out.ok, status: out.status ?? null };
+      audit(site.tenant, 'site.push', site.name, out.ok ? 'ok' : 'failed', { from, to, repo: site.repo, branch });
+      console.log(`push detected ${site.name} ${from} -> ${to}; redeploy ${out.ok ? 'started' : 'failed'}`);
+      persist();
+    }
+  } catch (err) {
+    console.error('poll:', err?.message ?? err);
+  } finally { polling = false; }
+}
+
 const server = createServer(async (req, res) => {
   // A thrown error inside the handler used to leave the client waiting forever, because nothing
   // responded and the exception only reached process.on('uncaughtException'). No route may hang.
@@ -636,6 +704,9 @@ const RESERVED = new Set([
     site.appId = made.appId;
   // the database outlives the request unless its id is kept, and then nothing can remove it
   site.postgresId = made.db?.postgresId ?? null;
+  // The sha we are building from. Without it the first poll would mistake already-current
+  // code for a new push and redeploy a site that was up to date.
+  site.commit = await headSha(site.repo, site.branch ?? 'main');
     site.host = made.host;
     site.url = made.url;
     store.sites.push(site);
@@ -861,5 +932,12 @@ process.on('unhandledRejection', (err) => { console.error('unhandled:', err?.mes
 
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`hosterd on http://127.0.0.1:${PORT}  live=${LIVE}  store=${DB}`);
+  // Push to deploy. A missing poller would look exactly like a broken webhook.
+  if (process.env.HOSTERD_POLL !== '0') {
+    const timer = setInterval(pollOnce, POLL_MS);
+    timer.unref?.();
+    const n = store.sites.filter((s) => s.kind === 'server' && s.repo).length;
+    console.log(`  watching ${n} repo(s) every ${POLL_MS / 1000}s`);
+  }
   if (!ADMIN) console.log('  no HOSTERD_ADMIN_KEY set: key minting disabled');
 });
