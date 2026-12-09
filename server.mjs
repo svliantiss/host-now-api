@@ -8,7 +8,7 @@
 //   * secrets are printed once, never stored in plaintext, never logged
 //   * a request with no live credentials produces a plan, not a mutation
 import { createServer } from 'node:http';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, createHmac, timingSafeEqual, createSign } from 'node:crypto';
 import { readFileSync, writeFileSync, mkdirSync, existsSync, readdirSync, rmSync } from 'node:fs';
 import pg from 'pg';
 import { join } from 'node:path';
@@ -136,6 +136,14 @@ const json = (res, code, body) => {
   res.end(s);
 };
 const fail = (res, code, name, message, next) => json(res, code, { code: name, message, next: next ?? null });
+// The webhook signature covers the exact bytes GitHub sent, so the body must be read once as a
+// string rather than parsed and re-serialised.
+const readRaw = async (req) => {
+  let b = '';
+  for await (const c of req) b += c;
+  return b;
+};
+
 const read = async (req) => {
   let b = '';
   for await (const c of req) b += c;
@@ -567,7 +575,6 @@ async function mintInstallationToken(installationId, pemOverride, appIdOverride)
   const now = Math.floor(Date.now() / 1000);
   const head = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT' })).toString('base64url');
   const body = Buffer.from(JSON.stringify({ iat: now - 60, exp: now + 540, iss: Number(appId) })).toString('base64url');
-  const { createSign } = await import('node:crypto');
   const sig = createSign('RSA-SHA256').update(`${head}.${body}`).sign(pem, 'base64url');
   const jwt = `${head}.${body}.${sig}`;
   const res = await fetch(`https://api.github.com/app/installations/${installationId}/access_tokens`, {
@@ -759,7 +766,24 @@ if (method === 'GET' && path === '/github/setup') {
 
 // GitHub calls this when the app is installed, and on push when the app has a hook.
 if (method === 'POST' && path === '/github/hook') {
-  const body = await read(req).catch(() => ({}));
+  // This route is unauthenticated by nature (GitHub calls it), so it must verify the HMAC that
+  // GitHub signs with the app's webhook secret. Without this, anyone could post an installation id.
+  const secret = process.env.HOSTERD_GH_HOOK_SECRET;
+  const sigHeader = req.headers['x-hub-signature-256'];
+  const rawBody = await readRaw(req);
+  if (secret) {
+    if (!sigHeader) return fail(res, 401, 'no_signature', 'missing x-hub-signature-256');
+    const want = 'sha256=' + createHmac('sha256', secret).update(rawBody).digest('hex');
+    const got = Buffer.from(String(sigHeader));
+    const exp = Buffer.from(want);
+    if (got.length !== exp.length || !timingSafeEqual(got, exp))
+      return fail(res, 401, 'bad_signature', 'signature does not match');
+  } else {
+    // No secret configured: accept nothing that could change state. It still logs, which is how
+    // an operator notices the secret was never set.
+    console.error('github hook: HOSTERD_GH_HOOK_SECRET is unset, so the hook is read-only');
+  }
+  const body = rawBody ? JSON.parse(rawBody) : {};
   const inst = body?.installation?.id ?? null;
   const repo = body?.repository?.full_name ?? null;
   if (inst) {
