@@ -711,7 +711,7 @@ function ghManifest() {
     // GitHub App names are globally unique. `host-now` was taken by an earlier half-finished
     // registration, and reusing it fails at GitHub's form with no useful message, so the default
     // is a distinct name and the operator can override it.
-    name: process.env.HOSTERD_GH_APP_NAME ?? 'host-now-hosting',
+    name: process.env.HOSTERD_GH_APP_NAME ?? 'host-now',
     url: 'https://host.abslm.nl',
     hook_attributes: { url: `${base}/github/hook`, active: true },
     redirect_url: `${base}/github/setup`,
@@ -872,7 +872,9 @@ if (method === 'GET' && path === '/github/setup') {
       appId: String(a.id), slug: a.slug, pem: a.pem, clientId: a.client_id,
       htmlUrl: a.html_url, webhookSecret: a.webhook_secret ?? null, registeredAt: now(),
     };
-    if (store.githubApp.webhookSecret && !process.env.HOSTERD_GH_HOOK_SECRET) {
+    // The freshly registered App is authoritative for its own deliveries, so its secret replaces
+    // whatever was left in the environment by a previous registration.
+    if (store.githubApp.webhookSecret) {
       process.env.HOSTERD_GH_HOOK_SECRET = store.githubApp.webhookSecret;
     }
     persist();
@@ -906,7 +908,7 @@ can now be deployed, and pushes to them redeploy automatically.</p>
 // GitHub calls this on install and on push. It is unauthenticated by nature, so it must verify the
 // HMAC signature; without that, anyone could post an installation id or fake a push.
 if (method === 'POST' && path === '/github/hook') {
-  const secret = process.env.HOSTERD_GH_HOOK_SECRET ?? operatorApp()?.webhookSecret ?? null;
+  const secret = operatorApp()?.webhookSecret ?? process.env.HOSTERD_GH_HOOK_SECRET ?? null;
   const sigHeader = req.headers['x-hub-signature-256'];
   const rawBody = await readRaw(req);
   if (!secret) return fail(res, 503, 'no_secret', 'no webhook secret is configured, refusing to trust the payload');
