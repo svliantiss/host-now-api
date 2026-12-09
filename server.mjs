@@ -560,6 +560,9 @@ function manifestFor(state) {
     url: 'https://host.abslm.nl',
     hook_attributes: { url: `${publicBase}/github/hook`, active: true },
     redirect_url: `${publicBase}/github/setup`,
+  // after the app is installed GitHub returns here with installation_id; without setup_url
+  // that id is never delivered and tokens can never be minted.
+  setup_url: `${publicBase}/github/setup`,
     // enough to read a private repo and to know which installation is which
     default_permissions: { contents: 'read', metadata: 'read' },
     public: false,
@@ -732,6 +735,22 @@ your private repositories. Public repositories never need this.</small></p>`);
 if (method === 'GET' && path === '/github/setup') {
   const code = url.searchParams.get('code');
   const state = url.searchParams.get('state');
+  const installationId = url.searchParams.get('installation_id');
+
+  // Case 1: the app already exists and was just installed. GitHub sends installation_id, no code.
+  if (installationId && !code) {
+    const rec = (store.github ?? [])[0];
+    if (!rec) return fail(res, 400, 'no_app', 'no GitHub App is registered yet', 'start at /github/connect');
+    rec.installationId = String(installationId);
+    rec.installedAt = now();
+    persist();
+    audit(rec.tenant, 'github.install', rec.slug, 'ok', { installationId: rec.installationId });
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    return res.end(`<!doctype html><meta charset="utf-8"><title>Installed</title>
+<style>body{font:16px/1.6 ui-sans-serif,system-ui;max-width:40rem;margin:4rem auto;padding:0 1.5rem}</style>
+<h1>GitHub App installed</h1><p>Installation <code>${rec.installationId}</code> is linked. Private repositories from this installation can now be deployed.</p>`);
+  }
+
   const pending = state ? GH_STATE.get(state) : null;
   if (pending && Date.now() - pending.at > GH_LOGIN_TTL_MS) GH_STATE.delete(state);
   if (!code) return fail(res, 400, 'no_code', 'GitHub did not return a code', 'start again at /github/connect');
