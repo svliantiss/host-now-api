@@ -773,33 +773,6 @@ async function canonicalSlug(app) {
   } catch { return app.slug; }
 }
 
-// Operator: rename the App from here instead of the GitHub UI. PATCH /app with the stored key keeps
-// the app id, the private keys and every installation; only the name and slug change. App names are
-// globally unique, so the target name must be free.
-if (method === 'GET' && path === '/github/rename') {
-  const qAdmin = String(url.searchParams.get('admin') ?? '');
-  if (!(isAdmin || (ADMIN && qAdmin === ADMIN))) return fail(res, 401, 'admin_required', 'operator only');
-  const to = String(url.searchParams.get('to') ?? '').trim();
-  if (!/^[a-z0-9][a-z0-9-]{1,40}$/.test(to)) return fail(res, 400, 'bad_name', 'pass ?to=<new-app-name>');
-  const app = operatorApp();
-  if (!app) return fail(res, 503, 'no_app', 'no GitHub App is configured');
-  const nowSec = Math.floor(Date.now() / 1000);
-  const head = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT' })).toString('base64url');
-  const body = Buffer.from(JSON.stringify({ iat: nowSec - 60, exp: nowSec + 540, iss: Number(app.appId) })).toString('base64url');
-  const jwt = `${head}.${body}.${createSign('RSA-SHA256').update(`${head}.${body}`).sign(app.pem, 'base64url')}`;
-  const r = await fetch('https://api.github.com/app', {
-    method: 'PATCH',
-    headers: { authorization: `Bearer ${jwt}`, accept: 'application/vnd.github+json', 'content-type': 'application/json', 'user-agent': 'host-now' },
-    body: JSON.stringify({ name: to }),
-    signal: AbortSignal.timeout(15_000),
-  });
-  const info = await r.json().catch(() => ({}));
-  if (!r.ok) return json(res, r.status, { ok: false, reason: 'github_rejected', detail: info?.message ?? null, errors: info?.errors ?? null });
-  if (store.githubApp) { store.githubApp.slug = info.slug; store.githubApp.name = info.name; persist(); }
-  audit('*app*', 'github.rename', info.slug ?? to, 'ok', { appId: String(info.id ?? app.appId) });
-  return json(res, 200, { ok: true, appId: String(info.id ?? app.appId), slug: info.slug, name: info.name });
-}
-
 // Operator diagnostic: prove the stored App credentials actually sign. A JWT accepted by GET /app
 // is the same primitive every installation token is minted from, so a green result here means a
 // private clone will authenticate. Without it, a bad PEM fails silently as an anonymous clone.
