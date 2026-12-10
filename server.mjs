@@ -1363,7 +1363,11 @@ const RESERVED = new Set([
     const body = await read(req);
     // body must exist before this is evaluated; reading it a line early threw and left the request
     // hanging with no reply at all, which looks like a network fault rather than a bug
-    const anonServer = staticOnly && body.kind === 'server';
+    // Anonymous machines are implemented and tested, but they stay OFF until outbound SMTP is
+    // blocked at the firewall. Measured 2026-12-10 from an anonymous container: ports 25, 465 and
+    // 587 all answered in 15-35ms, so an anonymous container can post mail from this IP the moment
+    // it exists. Flip HOSTERD_ANON_SERVERS=1 once the host drops those ports.
+    const anonServer = staticOnly && body.kind === 'server' && process.env.HOSTERD_ANON_SERVERS === '1';
     const wantsStatic = body.kind === 'static' || (staticOnly && body.kind !== 'server');
     const name = body.name ?? generated();
     if (!NAME.test(name)) return fail(res, 400, 'bad_request', 'name must be 3-30 chars of a-z, 0-9 and hyphens');
@@ -1377,6 +1381,9 @@ const RESERVED = new Set([
       return fail(res, 403, 'static_only', 'an anonymous key cannot build, run a server, or create a database', 'connect a GitHub identity for that');
     // An anonymous key may run exactly one small machine from a public repo. No database: that
     // needs an identity we can hold responsible, and disk is what costs us permanently.
+    if (staticOnly && body.kind === 'server' && process.env.HOSTERD_ANON_SERVERS !== '1')
+      return fail(res, 403, 'anon_servers_off', 'an anonymous key cannot run a machine yet',
+        'set HOSTERD_ANON_SERVERS=1 after SMTP egress is blocked');
     if (anonServer && !body.repo)
       return fail(res, 400, 'bad_request', 'a server needs a repo', 'kind:"server" with repo "owner/name"');
     if (anonServer && body.db)
