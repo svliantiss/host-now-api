@@ -220,6 +220,23 @@ async function teardownServer(site) {
   return { ok: app.ok, app: app.status, db: db?.status ?? null };
 }
 
+// A finished site owns two secrets: its environment block and its database password. Neither
+// belongs in a listing that ends up in a terminal screenshot or a shared screen. The single-site
+// read keeps the database password because it is the caller's own database and the only copy that
+// exists; the environment stays masked either way.
+function siteView(site, { secrets = false } = {}) {
+  const { env, dbInfo, ...rest } = site;
+  const view = {
+    ...rest,
+    env: env ? Object.fromEntries(Object.keys(env).map((k) => [k, '<set>'])) : null,
+  };
+  if (dbInfo) {
+    if (secrets) { view.dbInfo = dbInfo; }
+    else { const { password, ...safe } = dbInfo; view.dbInfo = safe; }
+  }
+  return view;
+}
+
 // ---- databases reach the internet on 443, never on 5432 ---------------------------------
 // This host accepts 22/80/443 inbound and nothing else; a Docker-published port is filtered too
 // (measured: a database publishing 0.0.0.0:15432 is unreachable). So the only road out is the
@@ -306,6 +323,9 @@ async function provisionServer(site) {
   const made = await call('/application.create', { name: site.name, appName: site.name, environmentId: envId });
   const appId = made.body?.applicationId;
   if (!appId) return { ok: false, reason: `application.create: ${made.body?.message ?? made.status}`, steps };
+  // remember it on the record immediately: if a later step throws, the caller must still be able
+  // to delete this container instead of leaving it running and unowned
+  site.appId = appId;
   steps.push('application.create');
 
   // 2. where the code comes from. A public repo needs no credential at all, which is the
@@ -1091,24 +1111,45 @@ const RESERVED = new Set([
       audit(key.id, 'site.create', name, 'ok', { kind: 'static', steps: plan.steps.length });
       return json(res, 201, { site, plan });
     }
-    const made = await provisionServer(site);
-    if (!made.ok) {
-      audit(key.id, 'site.fail', name, 'failed', { reason: made.reason });
-      return fail(res, 502, 'provision_failed', made.reason, 'nothing was created; fix the origin credentials and retry');
-    }
-    site.state = 'deploying';
-    site.appId = made.appId;
-  // the database outlives the request unless its id is kept, and then nothing can remove it
-  site.postgresId = made.db?.postgresId ?? null;
-  // The sha we are building from. Without it the first poll would mistake already-current
-  // code for a new push and redeploy a site that was up to date.
-  site.commit = await headSha(site.repo, site.branch ?? 'main');
-    site.host = made.host;
-    site.url = made.url;
+    // Provisioning a container is minutes of work: create the app, bind the repo, build, start
+    // Postgres, write the 443 router. Doing that inside the request is what produced a 504 at the
+    // guard while the work carried on, with the app and database it created recorded nowhere.
+    // Record first, answer immediately, and let the caller poll /sites/<name>.
+    site.state = 'provisioning';
     store.sites.push(site);
     persist();
-    audit(key.id, 'site.create', name, 'ok', { kind: 'server', appId: made.appId });
-    return json(res, 201, { site, deploy: made });
+    audit(key.id, 'site.create', name, 'ok', { kind: 'server', mode: 'background' });
+    json(res, 201, { site: siteView(site, { secrets: true }), provisioning: true });
+
+    provisionServer(site).then(async (made) => {
+      if (!made.ok) {
+        site.state = 'failed';
+        site.failReason = made.reason ?? 'provision_failed';
+        persist();
+        audit(key.id, 'site.fail', name, 'failed', { reason: site.failReason });
+        return;
+      }
+      site.host = made.host;
+      site.url = made.url;
+      // the database outlives the request unless its id is kept, and then nothing can remove it
+      site.postgresId = made.db?.postgresId ?? null;
+      // keep the coordinates so the caller can read the URL back after the fact
+      if (made.db) site.dbInfo = made.db;
+      // The sha we are building from. Without it the first poll would mistake already-current
+      // code for a new push and redeploy a site that was up to date.
+      site.commit = await headSha(site.repo, site.branch ?? 'main').catch(() => null);
+      site.state = 'deploying';
+      persist();
+      audit(key.id, 'site.provisioned', name, 'ok', { appId: made.appId, db: Boolean(made.db), steps: made.steps });
+    }).catch(async (err) => {
+      site.state = 'failed';
+      site.failReason = String(err?.message ?? err);
+      // never leave a half-built container running and unowned
+      if (site.appId) await teardownServer({ ...site, db: false }).catch(() => {});
+      persist();
+      audit(key.id, 'site.fail', name, 'failed', { reason: site.failReason });
+    });
+    return;
   }
 
   if (method === 'POST' && path === '/republish') {
@@ -1155,7 +1196,7 @@ const RESERVED = new Set([
   if (method === 'GET' && path === '/sites') {
     if (!can(key, 'sites:read')) return fail(res, 403, 'scope', 'this key cannot read sites');
     const own = key.tenant === '*' ? store.sites : store.sites.filter((s) => s.tenant === key.tenant);
-    return json(res, 200, own);
+    return json(res, 200, own.map((s) => siteView(s)));
   }
 
   const one = path.match(/^\/sites\/([a-z0-9-]+)$/);
