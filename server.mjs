@@ -696,7 +696,8 @@ function ghManifest() {
     // registration, and reusing it fails at GitHub's form with no useful message, so the default
     // is a distinct name and the operator can override it.
     name: process.env.HOSTERD_GH_APP_NAME ?? 'host-now',
-    url: 'https://host.abslm.nl',
+    // a homepage that actually resolves; host.abslm.nl has no DNS record
+    url: 'https://api.host.abslm.nl',
     hook_attributes: { url: `${base}/github/hook`, active: true },
     redirect_url: `${base}/github/setup`,
     setup_url: `${base}/github/setup`,
@@ -793,6 +794,30 @@ const server = createServer(async (req, res) => {
   if (needsMaster) {
     if (!MASTER) return fail(res, 503, 'no_master', 'HOSTERD_MASTER_KEY is not set on the server', 'set it in the environment');
     if (!masterOk) return fail(res, 401, 'master_required', 'this route requires the master key', 'send x-hosterd-master: $HOSTERD_MASTER_KEY');
+  }
+
+  // Public, before any auth: the App's homepage URL and any human typing the API host both land
+  // here. It says what this is and where the real instructions are, and nothing else.
+  if (method === 'GET' && (path === '/' || path === '/index.html')) {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    return res.end(`<!doctype html>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>host-now</title>
+<style>body{font:16px/1.65 ui-sans-serif,system-ui;max-width:38rem;margin:4rem auto;padding:0 1.5rem;color:#111}
+code{background:#f4f4f4;padding:.15rem .35rem;border-radius:.25rem}
+table{border-collapse:collapse;margin:1.5rem 0}td,th{text-align:left;padding:.4rem .8rem;border-bottom:1px solid #eee}</style>
+<h1>host-now</h1>
+<p>Static sites and container deploys with a Postgres that works from your laptop.</p>
+<table>
+<tr><th>API</th><td><code>https://api.host.abslm.nl</code></td></tr>
+<tr><th>Sites</th><td><code>https://&lt;name&gt;.host.abslm.nl</code></td></tr>
+<tr><th>Databases</th><td><code>postgresql://...@&lt;name&gt;-db.host.abslm.nl:443/&lt;db&gt;?sslmode=require</code></td></tr>
+</table>
+<p>This host only answers on 22, 80 and 443, so databases are published on 443 with TLS rather
+than on a port of their own.</p>
+<p><a href="https://github.com/Absolum1/host-now">github.com/Absolum1/host-now</a> has the CLI and the
+full instructions.</p>
+`);
   }
 
   if (method === 'GET' && path === '/health') return json(res, 200, { ok: true, live: LIVE, sites: store.sites.length });
