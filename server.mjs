@@ -617,13 +617,20 @@ async function pollOnce() {
 const server = createServer(async (req, res) => {
   // A thrown error inside the handler used to leave the client waiting forever, because nothing
   // responded and the exception only reached process.on('uncaughtException'). No route may hang.
+  // Provisioning a container is not a 30-second job: create the app, bind the repo, create and
+  // start Postgres, write the 443 router. The guard used to be 30s for every route, so a slow
+  // deploy answered 504 while the work carried on in the background, and the app and database it
+  // had already created were never recorded anywhere. That is how an operator ends up with paid
+  // containers nobody can find. Slow routes get a realistic budget instead.
+  const slowRoute = method === 'POST' && (path === '/sites' || path === '/republish');
+  const guardMs = slowRoute ? 300_000 : 30_000;
   const guard = setTimeout(() => {
     if (res.headersSent) return;
     try {
       res.writeHead(504, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ code: 'handler_timeout', message: 'the handler did not respond in 30s' }));
+      res.end(JSON.stringify({ code: 'handler_timeout', message: `the handler did not respond in ${guardMs / 1000}s` }));
     } catch { /* socket already gone */ }
-  }, 30_000);
+  }, guardMs);
   res.on('close', () => clearTimeout(guard));
 
   const url = new URL(req.url ?? '/', 'http://hosterd');
