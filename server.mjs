@@ -1118,6 +1118,18 @@ full instructions.</p>
     if (!app?.clientId)
       return fail(res, 503, 'no_app', 'no GitHub App is registered, so nobody can sign in',
         'operator: GET /github/app/new?admin=... once, then GET /github/selfcheck?admin=...');
+    // TEMP diagnostic: which hop cannot be reached from this host
+    if (url.searchParams.get('debug') === '1') {
+      const probe = {};
+      for (const target of ['https://api.github.com/', 'https://github.com/login/device/code', 'https://github.com/']) {
+        const t0 = Date.now();
+        try {
+          const r = await fetch(target, { method: 'GET', signal: AbortSignal.timeout(8000), headers: { accept: 'application/json' } });
+          probe[target] = `status ${r.status} in ${Date.now() - t0}ms`;
+        } catch (e) { probe[target] = `${e.name} after ${Date.now() - t0}ms`; }
+      }
+      return json(res, 200, { probe });
+    }
     const t = Date.now();
     const hits = (ghHits.get(ip) ?? []).filter((x) => t - x < 3600_000);
     if (hits.length >= 10) return fail(res, 429, 'rate_limited', 'ten sign-in attempts per hour per address', 'try later');
