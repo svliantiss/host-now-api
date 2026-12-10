@@ -312,10 +312,10 @@ function dbBootstrapScript(cert, key) {
 set -e
 umask 077
 cat > /tmp/s.key <<'HOSTNOW_KEY'
-${key.trim()}
+${String(key).trim()}
 HOSTNOW_KEY
 cat > /tmp/s.crt <<'HOSTNOW_CERT'
-${cert.trim()}
+${String(cert).trim()}
 HOSTNOW_CERT
 cat > /tmp/hba.conf <<'HOSTNOW_HBA'
 # managed by host-now: TLS is required, so no plaintext Postgres travels this network
