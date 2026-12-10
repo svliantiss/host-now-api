@@ -1108,7 +1108,7 @@ full instructions.</p>
     if (hits.length >= 5) return fail(res, 429, 'rate_limited', 'five anonymous keys per hour per address', 'try later, or connect a GitHub identity');
     hits.push(t); anonHits.set(ip, hits);
     const tenant = 'anon-' + randomBytes(4).toString('hex');
-    const { secret, rec } = mintKey({ label: 'anon-' + ip.slice(0, 8), tenant, kind: 'anon', scopes: ['sites:read', 'static:write'], ttlSeconds: 86400 });
+    const { secret, rec } = mintKey({ label: 'anon-' + ip.slice(0, 8), tenant, kind: 'anon', scopes: ['sites:read', 'static:write', 'sites:delete'], ttlSeconds: 86400 });
     audit(rec.id, 'key.anon', rec.id, 'ok', { ip, tenant });
     return json(res, 201, { secret, tenant, scopes: rec.scopes, expiresAt: rec.expiresAt, limits: { sites: 1, static: true, bytes: 52428800 } });
   }
@@ -1527,7 +1527,11 @@ const RESERVED = new Set([
     // must not be able to remove a site. This matched sites:write until 2026-12-09, which
     // let a 3-scope key delete. The second DELETE route at the end of this block already
     // checked sites:delete correctly, so the two disagreed.
-    if (!can(key, 'sites:delete') && !can(key, 'keys:admin'))
+    // An anonymous key gets one machine, so it must be able to give that slot back. Without this
+    // the single slot is consumed forever: it can create, and never remove what it created.
+    const ownAnon = key.kind === 'anon'
+      && store.sites.some((x) => x.name === one[1] && x.tenant === key.tenant);
+    if (!can(key, 'sites:delete') && !can(key, 'keys:admin') && !ownAnon)
       return fail(res, 403, 'scope', 'this key cannot delete sites', 'this key needs sites:delete');
     const i = store.sites.findIndex((s) => s.name === one[1] && (can(key, 'keys:admin') || s.tenant === key.tenant));
     if (i < 0) return fail(res, 404, 'no_site', 'unknown site', 'host-now status');
@@ -1653,7 +1657,9 @@ const RESERVED = new Set([
 
   // delete is a separate scope, deliberately not implied by write
   if (method === 'DELETE' && one) {
-    if (!can(key, 'sites:delete') && !can(key, 'keys:admin')) return fail(res, 403, 'scope', 'deleting a site needs sites:delete', 'host-now key create --allow delete');
+    const ownAnon2 = key.kind === 'anon'
+      && store.sites.some((x) => x.name === one[1] && x.tenant === key.tenant);
+    if (!can(key, 'sites:delete') && !can(key, 'keys:admin') && !ownAnon2) return fail(res, 403, 'scope', 'deleting a site needs sites:delete', 'host-now key create --allow delete');
     const i = store.sites.findIndex((s) => s.name === one[1] && (can(key, 'keys:admin') || s.tenant === key.tenant));
     if (i < 0) return fail(res, 404, 'no_site', 'unknown site');
     const [gone] = store.sites.splice(i, 1);
