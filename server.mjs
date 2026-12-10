@@ -317,7 +317,7 @@ async function provisionServer(site) {
   // find out which call hung was to guess. It is persisted so the next request can read it, which
   // is also what a customer needs in order to tell us where it stopped.
   const note = (step) => {
-    note(step);
+    steps.push(step);
     site.provisionSteps = steps.slice();
     persist();
   };
