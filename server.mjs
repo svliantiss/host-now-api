@@ -9,6 +9,7 @@
 //   * a request with no live credentials produces a plan, not a mutation
 import { createServer } from 'node:http';
 import { createHash, randomBytes, createHmac, timingSafeEqual, createSign } from 'node:crypto';
+import selfsigned from 'selfsigned';
 import { readFileSync, writeFileSync, mkdirSync, existsSync, readdirSync, rmSync } from 'node:fs';
 import pg from 'pg';
 import { join } from 'node:path';
@@ -281,8 +282,11 @@ tcp:
         - websecure
       rule: HostSNI(\`${host}\`)
       service: ${slug}-db-service
+      # passthrough, not termination: the database holds its own certificate and speaks TLS
+      # itself, so the bytes are encrypted inside this host too. Terminating here would leave the
+      # Postgres protocol in clear text on a Docker network shared with unrelated projects.
       tls:
-        certResolver: letsencrypt
+        passthrough: true
   services:
     ${slug}-db-service:
       loadBalancer:
@@ -291,6 +295,34 @@ tcp:
 `;
   const w = await writeTraefikFile(dbRouterFile(slug), config);
   return { host, ok: w.ok, status: w.status, reason: w.ok ? null : (w.body ?? '').slice(0, 200) };
+}
+
+// Postgres cannot be given a certificate by the platform unless the platform puts one in the
+// container, and the image refuses a key that is group- or world-readable. So one mounted script
+// writes the certificate, the key and a pg_hba that REJECTS unencrypted TCP, then hands over to the
+// image's own entrypoint. One file, because Dokploy's multi-file mounts were measured giving every
+// path the same content.
+function dbBootstrapScript(host, cert, key) {
+  return `#!/bin/sh
+set -e
+umask 077
+cat > /tmp/s.key <<'HOSTNOW_KEY'
+${key.trim()}
+HOSTNOW_KEY
+cat > /tmp/s.crt <<'HOSTNOW_CERT'
+${cert.trim()}
+HOSTNOW_CERT
+cat > /tmp/hba.conf <<'HOSTNOW_HBA'
+# managed by host-now: no plaintext TCP, from anyone, including the application container
+local   all all trust
+hostssl all all all scram-sha-256
+hostnossl all all all reject
+HOSTNOW_HBA
+chmod 600 /tmp/s.key
+chmod 644 /tmp/s.crt /tmp/hba.conf
+chown postgres:postgres /tmp/s.key /tmp/s.crt /tmp/hba.conf
+exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/tmp/s.crt -c ssl_key_file=/tmp/s.key -c hba_file=/tmp/hba.conf
+`;
 }
 
 async function retireDb(site) {
@@ -431,7 +463,32 @@ async function provisionServer(site) {
       // record the id before anything else can fail: an unrecorded database cannot be removed
       site.postgresId = madeDb.body.postgresId;
       persist();
+      note('postgres.create');
+      const dbHost = `${site.name}-db.${DB_SUFFIX}`;
+      // A certificate for this one hostname, minted here and never leaving the database. Valid for
+      // ten years because there is no ACME client inside the container to renew one, and a rotating
+      // certificate would break every client that pinned it.
+      const pems = selfsigned.generate([{ name: 'commonName', value: dbHost }], {
+        days: 3650, keySize: 2048, algorithm: 'sha256',
+        extensions: [
+          { name: 'subjectAltName', altNames: [{ type: 2, value: dbHost }] },
+          { name: 'basicConstraints', cA: true },
+        ],
+      });
+      // the image will not start with TLS unless it is told to, and it will not accept a key that
+      // is readable by anyone else. One script does both, and refuses plaintext TCP.
+      const mounted = await call('/mounts.create', {
+        serviceType: 'postgres', serviceId: madeDb.body.postgresId,
+        type: 'file', mountPath: '/certs/boot.sh',
+        content: dbBootstrapScript(dbHost, pems.cert, pems.private),
+      });
+      note(`db.mount:${mounted.status}`);
+      const cfg = await call('/postgres.update', {
+        postgresId: madeDb.body.postgresId, command: 'sh /certs/boot.sh',
+      });
+      note(`db.tls:${cfg.status}`);
       await call('/postgres.deploy', { postgresId: madeDb.body.postgresId });
+      note('db.deploy');
       db = {
         postgresId: madeDb.body.postgresId,
         containerHost: madeDb.body.appName,
@@ -439,18 +496,20 @@ async function provisionServer(site) {
         database: madeDb.body.databaseName,
         user: madeDb.body.databaseUser,
         password,
-        // what the app should put in DATABASE_URL
-        internalUrl: `postgresql://${madeDb.body.databaseUser}:${password}@${madeDb.body.appName}:5432/${madeDb.body.databaseName}`,
+        // Both URLs require TLS. The application speaks TLS to Postgres too: pg_hba rejects
+        // anything else, so the plaintext hop that used to exist inside this host is gone.
+        internalUrl: `postgresql://${madeDb.body.databaseUser}:${password}@${madeDb.body.appName}:5432/${madeDb.body.databaseName}?sslmode=require`,
         externalUrl: null,
+        // the public half of the database's certificate, for sslmode=verify-full
+        caPem: pems.cert,
         externalNote: 'pending: the 443 router is written below.',
       };
-      note('postgres.create');
       // give it a public door on 443 so it works from a laptop, CI and any GUI client
       const exposed = await exposeDb(site, db);
       if (exposed.ok) {
         db.externalHost = exposed.host;
         db.externalUrl = `postgresql://${db.user}:${db.password}@${exposed.host}:443/${db.database}?sslmode=require`;
-        db.externalNote = 'reachable from anywhere on 443 with TLS. Use this one from a laptop, CI or a GUI client.';
+        db.externalNote = 'TLS end to end on 443. Use this from a laptop, CI or a GUI client; verify-full with caPem.';
         note('db.expose:443');
       } else {
         note(`db.expose:${exposed.status}`);
@@ -1281,6 +1340,18 @@ const RESERVED = new Set([
     const site = store.sites.find((s) => s.name === one[1] && (can(key, 'keys:admin') || s.tenant === key.tenant));
     if (!site) return fail(res, 404, 'no_site', 'unknown site', 'host-now status');
     return json(res, 200, redact(site));
+  }
+
+  // the public half of the database certificate, so a client can download it and pin it once
+  const oneDbCa = path.match(/^\/sites\/([a-z0-9-]+)\/db\/ca\.pem$/);
+  if (method === 'GET' && oneDbCa) {
+    if (!can(key, 'db:read') && !can(key, 'keys:admin'))
+      return fail(res, 403, 'scope', 'this key cannot read databases', 'ask for db:read');
+    const site = store.sites.find((s) => s.name === oneDbCa[1] && (can(key, 'keys:admin') || s.tenant === key.tenant));
+    if (!site) return fail(res, 404, 'no_site', 'unknown site', 'host-now status');
+    if (!site.dbInfo?.caPem) return fail(res, 404, 'no_database', `${site.name} has no database`, 'deploy with --db');
+    res.writeHead(200, { 'content-type': 'application/x-pem-file' });
+    return res.end(site.dbInfo.caPem);
   }
 
   const oneDb = path.match(/^\/sites\/([a-z0-9-]+)\/db$/);

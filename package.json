@@ -3,6 +3,11 @@
   "private": true,
   "type": "module",
   "main": "server.mjs",
-  "scripts": { "start": "node server.mjs" },
-  "dependencies": { "pg": "^8.11.5" }
+  "scripts": {
+    "start": "node server.mjs"
+  },
+  "dependencies": {
+    "pg": "^8.11.5",
+    "selfsigned": "^2.4.1"
+  }
 }
