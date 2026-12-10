@@ -326,7 +326,6 @@ async function provisionServer(site) {
   // installation token; if they did not, the clone of a public repo needs nothing at all.
   let cloneAuth = null;
   const gh = (store.github ?? []).find((g) => g.tenant === site.tenant && g.installationId);
-  console.log('[diag] entry:', 'operatorApp=' + typeof operatorApp);
   const ghApp = operatorApp();
   if (gh && ghApp?.pem) {
     const token = await mintInstallationToken(gh.installationId, ghApp.pem, ghApp.appId);
@@ -627,6 +626,110 @@ async function pollOnce() {
   } finally { polling = false; }
 }
 
+function ghStateSecret() {
+  if (ADMIN) return ADMIN;
+  if (MASTER) return MASTER;
+  if (!store.stateSecret) { store.stateSecret = randomBytes(32).toString('hex'); persist(); }
+  return store.stateSecret;
+}
+function makeState(tenant) {
+  const rand = randomBytes(9).toString('base64url');
+  const body = `${Buffer.from(tenant).toString('base64url')}.${rand}`;
+  const sig = createHmac('sha256', ghStateSecret()).update(body).digest('base64url').slice(0, 24);
+  return `${body}.${sig}`;
+}
+function readState(state) {
+  const parts = String(state ?? '').split('.');
+  if (parts.length !== 3) return null;
+  const body = `${parts[0]}.${parts[1]}`;
+  const want = createHmac('sha256', ghStateSecret()).update(body).digest('base64url').slice(0, 24);
+  const a = Buffer.from(parts[2]); const b = Buffer.from(want);
+  if (a.length !== b.length || !timingSafeEqual(a, b)) return null;
+  try { return Buffer.from(parts[0], 'base64url').toString(); } catch { return null; }
+}
+
+const ghPublicBase = () => process.env.HOSTERD_PUBLIC_BASE ?? 'https://api.host.abslm.nl';
+// Two ways to have an App: registered through the manifest above, or configured directly from the
+// App's settings page. The second exists so an App that already exists (or whose manifest callback
+// failed) is still usable by setting HOSTERD_GH_APP_ID / _PEM / _SLUG.
+const operatorApp = () => store.githubApp ?? (
+  process.env.HOSTERD_GH_APP_ID && process.env.HOSTERD_GH_APP_PEM
+    ? {
+        appId: process.env.HOSTERD_GH_APP_ID,
+        pem: process.env.HOSTERD_GH_APP_PEM,
+        slug: process.env.HOSTERD_GH_APP_SLUG ?? 'host-now',
+      }
+    : null
+);
+
+function ghManifest() {
+  const base = ghPublicBase();
+  return {
+    // GitHub App names are globally unique. `host-now` was taken by an earlier half-finished
+    // registration, and reusing it fails at GitHub's form with no useful message, so the default
+    // is a distinct name and the operator can override it.
+    name: process.env.HOSTERD_GH_APP_NAME ?? 'host-now',
+    url: 'https://host.abslm.nl',
+    hook_attributes: { url: `${base}/github/hook`, active: true },
+    redirect_url: `${base}/github/setup`,
+    setup_url: `${base}/github/setup`,
+    // read code and metadata, nothing else. No writes, no issues, no org access.
+    default_permissions: { contents: 'read', metadata: 'read' },
+    // MUST be public. A private App can only be installed by the account that owns it, so every
+    // customer would be unable to install it and the whole login flow would dead-end.
+    public: true,
+    request_oauth_on_install: false,
+  };
+}
+
+// A JWT asserts "we are this App", the installation token it buys is scoped to that installation
+// and expires in an hour, so nothing long-lived is stored anywhere.
+async function mintInstallationToken(installationId, pem, appId) {
+  const key = pem ?? process.env.HOSTERD_GH_APP_PEM;
+  const id = appId ?? process.env.HOSTERD_GH_APP_ID;
+  if (!id || !key) return null;
+  const nowSec = Math.floor(Date.now() / 1000);
+  const head = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT' })).toString('base64url');
+  const body = Buffer.from(JSON.stringify({ iat: nowSec - 60, exp: nowSec + 540, iss: Number(id) })).toString('base64url');
+  const sig = createSign('RSA-SHA256').update(`${head}.${body}`).sign(key, 'base64url');
+  const r = await fetch(`https://api.github.com/app/installations/${installationId}/access_tokens`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${head}.${body}.${sig}`, accept: 'application/vnd.github+json', 'user-agent': 'host-now' },
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (!r.ok) return null;
+  return (await r.json())?.token ?? null;
+}
+
+const ghPage = (title, bodyHtml) => `<!doctype html>
+<meta charset="utf-8"><title>${title}</title>
+<style>body{font:16px/1.65 ui-sans-serif,system-ui;max-width:42rem;margin:4rem auto;padding:0 1.5rem;color:#111}
+button{font-size:1rem;padding:.7rem 1.2rem;border-radius:.5rem;border:0;background:#111;color:#fff;cursor:pointer}
+code{background:#f4f4f4;padding:.15rem .35rem;border-radius:.25rem}small{color:#666}a{color:#0645ad}</style>
+${bodyHtml}`;
+
+// The install URL is /apps/<slug>/installations/new and the slug changes if the App is renamed.
+// Resolve it from GitHub (signed with the stored key) so a rename is transparent, and cache it.
+async function canonicalSlug(app) {
+  try {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const head = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT' })).toString('base64url');
+    const body = Buffer.from(JSON.stringify({ iat: nowSec - 60, exp: nowSec + 300, iss: Number(app.appId) })).toString('base64url');
+    const jwt = `${head}.${body}.${createSign('RSA-SHA256').update(`${head}.${body}`).sign(app.pem, 'base64url')}`;
+    const r = await fetch('https://api.github.com/app', {
+      headers: { authorization: `Bearer ${jwt}`, accept: 'application/vnd.github+json', 'user-agent': 'host-now' },
+      signal: AbortSignal.timeout(8_000),
+    });
+    if (!r.ok) return app.slug;
+    const info = await r.json();
+    if (info?.slug && store.githubApp && store.githubApp.slug !== info.slug) {
+      store.githubApp.slug = info.slug;
+      persist();
+    }
+    return info?.slug ?? app.slug;
+  } catch { return app.slug; }
+}
+
 const server = createServer(async (req, res) => {
   // Declared before the guard: the guard decides its budget from the route, so reading `method`
   // below it threw "Cannot access 'method' before initialization" on every single request and the
@@ -761,109 +864,6 @@ const server = createServer(async (req, res) => {
 //      that can prove the operator started a registration;
 //   2. an in-memory map is lost on the redeploy that inevitably happens between clicking the button
 //      and GitHub calling back.
-function ghStateSecret() {
-  if (ADMIN) return ADMIN;
-  if (MASTER) return MASTER;
-  if (!store.stateSecret) { store.stateSecret = randomBytes(32).toString('hex'); persist(); }
-  return store.stateSecret;
-}
-function makeState(tenant) {
-  const rand = randomBytes(9).toString('base64url');
-  const body = `${Buffer.from(tenant).toString('base64url')}.${rand}`;
-  const sig = createHmac('sha256', ghStateSecret()).update(body).digest('base64url').slice(0, 24);
-  return `${body}.${sig}`;
-}
-function readState(state) {
-  const parts = String(state ?? '').split('.');
-  if (parts.length !== 3) return null;
-  const body = `${parts[0]}.${parts[1]}`;
-  const want = createHmac('sha256', ghStateSecret()).update(body).digest('base64url').slice(0, 24);
-  const a = Buffer.from(parts[2]); const b = Buffer.from(want);
-  if (a.length !== b.length || !timingSafeEqual(a, b)) return null;
-  try { return Buffer.from(parts[0], 'base64url').toString(); } catch { return null; }
-}
-
-const ghPublicBase = () => process.env.HOSTERD_PUBLIC_BASE ?? 'https://api.host.abslm.nl';
-// Two ways to have an App: registered through the manifest above, or configured directly from the
-// App's settings page. The second exists so an App that already exists (or whose manifest callback
-// failed) is still usable by setting HOSTERD_GH_APP_ID / _PEM / _SLUG.
-const operatorApp = () => store.githubApp ?? (
-  process.env.HOSTERD_GH_APP_ID && process.env.HOSTERD_GH_APP_PEM
-    ? {
-        appId: process.env.HOSTERD_GH_APP_ID,
-        pem: process.env.HOSTERD_GH_APP_PEM,
-        slug: process.env.HOSTERD_GH_APP_SLUG ?? 'host-now',
-      }
-    : null
-);
-
-function ghManifest() {
-  const base = ghPublicBase();
-  return {
-    // GitHub App names are globally unique. `host-now` was taken by an earlier half-finished
-    // registration, and reusing it fails at GitHub's form with no useful message, so the default
-    // is a distinct name and the operator can override it.
-    name: process.env.HOSTERD_GH_APP_NAME ?? 'host-now',
-    url: 'https://host.abslm.nl',
-    hook_attributes: { url: `${base}/github/hook`, active: true },
-    redirect_url: `${base}/github/setup`,
-    setup_url: `${base}/github/setup`,
-    // read code and metadata, nothing else. No writes, no issues, no org access.
-    default_permissions: { contents: 'read', metadata: 'read' },
-    // MUST be public. A private App can only be installed by the account that owns it, so every
-    // customer would be unable to install it and the whole login flow would dead-end.
-    public: true,
-    request_oauth_on_install: false,
-  };
-}
-
-// A JWT asserts "we are this App", the installation token it buys is scoped to that installation
-// and expires in an hour, so nothing long-lived is stored anywhere.
-async function mintInstallationToken(installationId, pem, appId) {
-  const key = pem ?? process.env.HOSTERD_GH_APP_PEM;
-  const id = appId ?? process.env.HOSTERD_GH_APP_ID;
-  if (!id || !key) return null;
-  const nowSec = Math.floor(Date.now() / 1000);
-  const head = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT' })).toString('base64url');
-  const body = Buffer.from(JSON.stringify({ iat: nowSec - 60, exp: nowSec + 540, iss: Number(id) })).toString('base64url');
-  const sig = createSign('RSA-SHA256').update(`${head}.${body}`).sign(key, 'base64url');
-  const r = await fetch(`https://api.github.com/app/installations/${installationId}/access_tokens`, {
-    method: 'POST',
-    headers: { authorization: `Bearer ${head}.${body}.${sig}`, accept: 'application/vnd.github+json', 'user-agent': 'host-now' },
-    signal: AbortSignal.timeout(10_000),
-  });
-  if (!r.ok) return null;
-  return (await r.json())?.token ?? null;
-}
-
-const ghPage = (title, bodyHtml) => `<!doctype html>
-<meta charset="utf-8"><title>${title}</title>
-<style>body{font:16px/1.65 ui-sans-serif,system-ui;max-width:42rem;margin:4rem auto;padding:0 1.5rem;color:#111}
-button{font-size:1rem;padding:.7rem 1.2rem;border-radius:.5rem;border:0;background:#111;color:#fff;cursor:pointer}
-code{background:#f4f4f4;padding:.15rem .35rem;border-radius:.25rem}small{color:#666}a{color:#0645ad}</style>
-${bodyHtml}`;
-
-// The install URL is /apps/<slug>/installations/new and the slug changes if the App is renamed.
-// Resolve it from GitHub (signed with the stored key) so a rename is transparent, and cache it.
-async function canonicalSlug(app) {
-  try {
-    const nowSec = Math.floor(Date.now() / 1000);
-    const head = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT' })).toString('base64url');
-    const body = Buffer.from(JSON.stringify({ iat: nowSec - 60, exp: nowSec + 300, iss: Number(app.appId) })).toString('base64url');
-    const jwt = `${head}.${body}.${createSign('RSA-SHA256').update(`${head}.${body}`).sign(app.pem, 'base64url')}`;
-    const r = await fetch('https://api.github.com/app', {
-      headers: { authorization: `Bearer ${jwt}`, accept: 'application/vnd.github+json', 'user-agent': 'host-now' },
-      signal: AbortSignal.timeout(8_000),
-    });
-    if (!r.ok) return app.slug;
-    const info = await r.json();
-    if (info?.slug && store.githubApp && store.githubApp.slug !== info.slug) {
-      store.githubApp.slug = info.slug;
-      persist();
-    }
-    return info?.slug ?? app.slug;
-  } catch { return app.slug; }
-}
 
 // Operator diagnostic: prove the stored App credentials actually sign. A JWT accepted by GET /app
 // is the same primitive every installation token is minted from, so a green result here means a
@@ -1383,5 +1383,3 @@ server.listen(PORT, '0.0.0.0', () => {
   }
   if (!ADMIN) console.log('  no HOSTERD_ADMIN_KEY set: key minting disabled');
 });
-
-console.log('[boot] after definitions: operatorApp=' + typeof operatorApp + ' provisionServer=' + typeof provisionServer + ' file=' + import.meta.url);
