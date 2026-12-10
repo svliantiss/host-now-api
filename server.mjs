@@ -326,7 +326,7 @@ async function provisionServer(site) {
   // installation token; if they did not, the clone of a public repo needs nothing at all.
   let cloneAuth = null;
   const gh = (store.github ?? []).find((g) => g.tenant === site.tenant && g.installationId);
-  console.log('[diag] inside provisionServer, operatorApp =', typeof operatorApp);
+  console.log('[diag] entry:', 'operatorApp=' + typeof operatorApp);
   const ghApp = operatorApp();
   if (gh && ghApp?.pem) {
     const token = await mintInstallationToken(gh.installationId, ghApp.pem, ghApp.appId);
@@ -1383,3 +1383,5 @@ server.listen(PORT, '0.0.0.0', () => {
   }
   if (!ADMIN) console.log('  no HOSTERD_ADMIN_KEY set: key minting disabled');
 });
+
+console.log('[boot] after definitions: operatorApp=' + typeof operatorApp + ' provisionServer=' + typeof provisionServer + ' file=' + import.meta.url);
