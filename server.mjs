@@ -1010,6 +1010,7 @@ async function canonicalSlug(app) {
 }
 
 const server = createServer(async (req, res) => {
+  try {  // a thrown handler used to hang until the 30s guard; answer instead
   // Declared before the guard: the guard decides its budget from the route, so reading `method`
   // below it threw "Cannot access 'method' before initialization" on every single request and the
   // API answered nothing at all. Order here is load-bearing.
@@ -1118,43 +1119,20 @@ full instructions.</p>
     if (!app?.clientId)
       return fail(res, 503, 'no_app', 'no GitHub App is registered, so nobody can sign in',
         'operator: GET /github/app/new?admin=... once, then GET /github/selfcheck?admin=...');
-    // TEMP diagnostic: which hop cannot be reached from this host
-    if (url.searchParams.get('debug') === '1') {
-      const probe = {};
-      for (const target of ['https://api.github.com/', 'https://github.com/login/device/code', 'https://github.com/']) {
-        const t0 = Date.now();
-        try {
-          const r = await fetch(target, { method: 'GET', signal: AbortSignal.timeout(8000), headers: { accept: 'application/json' } });
-          probe[target] = `status ${r.status} in ${Date.now() - t0}ms`;
-        } catch (e) { probe[target] = `${e.name} after ${Date.now() - t0}ms`; }
-      }
-      // and the exact call the route makes
-      const t1 = Date.now();
-      try {
-        const r = await fetch('https://github.com/login/device/code', {
-          method: 'POST',
-          headers: { accept: 'application/json', 'content-type': 'application/json' },
-          body: JSON.stringify({ client_id: operatorApp()?.clientId, scope: 'read:user' }),
-          signal: AbortSignal.timeout(8000),
-        });
-        probe.POST = `status ${r.status} in ${Date.now() - t1}ms: ${(await r.text()).slice(0, 120)}`;
-      } catch (e) { probe.POST = `${e.name}: ${e.message} after ${Date.now() - t1}ms`; }
-      return json(res, 200, { probe });
-    }
+    // ip is a local of the /anon route, not this one. Reaching for it here threw, and because
+    // nothing wrote a response the request hung until the 30s guard answered 504.
+    const signInIp = (req.headers['x-forwarded-for'] ?? req.socket.remoteAddress ?? 'unknown').toString().split(',')[0].trim();
     const t = Date.now();
-    const hits = (ghHits.get(ip) ?? []).filter((x) => t - x < 3600_000);
+    const hits = (ghHits.get(signInIp) ?? []).filter((x) => t - x < 3600_000);
     if (hits.length >= 10) return fail(res, 429, 'rate_limited', 'ten sign-in attempts per hour per address', 'try later');
-    hits.push(t); ghHits.set(ip, hits);
-    const tg = Date.now(); console.error('ghstart: begin');
+    hits.push(t); ghHits.set(signInIp, hits);
     const r = await fetch('https://github.com/login/device/code', {
       method: 'POST',
       headers: { accept: 'application/json', 'content-type': 'application/json' },
       body: JSON.stringify({ client_id: app.clientId, scope: 'read:user' }),
       signal: AbortSignal.timeout(20_000),
     });
-    console.error('ghstart: headers', Date.now() - tg);
     const j = await r.json().catch(() => ({}));
-    console.error('ghstart: body', Date.now() - tg, JSON.stringify(j).slice(0, 100));
     if (j.error === 'device_flow_disabled')
       return fail(res, 503, 'device_flow_disabled', 'GitHub has the device flow switched off for this App',
         `enable Device Flow for ${app.slug} at https://github.com/settings/apps/${app.slug}`);
@@ -1830,6 +1808,15 @@ const RESERVED = new Set([
   }
 
   return fail(res, 404, 'no_route', `${method} ${path}`, 'see docs/host-now-cli-spec.md');
+  } catch (err) {
+    // Anything thrown below this line is a bug in a route, and a bug must not look like a slow
+    // network. Answer once, with the reason.
+    console.error('handler failed:', err?.stack ?? err);
+    if (!res.headersSent) {
+      res.writeHead(500, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ code: 'handler_failed', message: String(err?.message ?? err) }));
+    } else { try { res.end(); } catch { /* already closed */ } }
+  }
 });
 
 server.on('request', (req, res) => { /* handler errors are caught below */ });
