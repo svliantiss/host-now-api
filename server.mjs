@@ -1128,6 +1128,17 @@ full instructions.</p>
           probe[target] = `status ${r.status} in ${Date.now() - t0}ms`;
         } catch (e) { probe[target] = `${e.name} after ${Date.now() - t0}ms`; }
       }
+      // and the exact call the route makes
+      const t1 = Date.now();
+      try {
+        const r = await fetch('https://github.com/login/device/code', {
+          method: 'POST',
+          headers: { accept: 'application/json', 'content-type': 'application/json' },
+          body: JSON.stringify({ client_id: operatorApp()?.clientId, scope: 'read:user' }),
+          signal: AbortSignal.timeout(8000),
+        });
+        probe.POST = `status ${r.status} in ${Date.now() - t1}ms: ${(await r.text()).slice(0, 120)}`;
+      } catch (e) { probe.POST = `${e.name}: ${e.message} after ${Date.now() - t1}ms`; }
       return json(res, 200, { probe });
     }
     const t = Date.now();
