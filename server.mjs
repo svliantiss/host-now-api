@@ -41,9 +41,13 @@ const LIVE = process.env.HOSTERD_LIVE === '1' && Boolean(process.env.DOKPLOY_TOK
 const SCOPES = new Set(['sites:read', 'sites:write', 'sites:delete', 'db:read', 'db:write', 'keys:admin', 'log:read', 'static:write']);
 const ANON_ON = process.env.HOSTERD_ANON === '1';
 const anonHits = new Map(); // ip -> [timestamps]
+const ghHits = new Map(); // ip -> [timestamps] for the sign-in front door
+// Sign-in eligibility. 0 means anyone with a GitHub account; raise it later to require accounts
+// older than N days without touching the flow itself.
+const MIN_GITHUB_AGE_DAYS = Number(process.env.HOSTERD_MIN_GITHUB_AGE_DAYS ?? 0);
 
 // ---- store ---------------------------------------------------------------
-function blank() { return { version: 1, tenants: [], keys: [], sites: [], audit: [], github: [], githubApp: null, stateSecret: null }; }
+function blank() { return { version: 1, tenants: [], keys: [], sites: [], audit: [], github: [], githubApp: null, stateSecret: null, accounts: [] }; }
 if (!process.env.DATABASE_URL) { console.error('FATAL: DATABASE_URL is required'); process.exit(1); }
 const pool = new pg.Pool({
   connectionString: process.env.DATABASE_URL,
@@ -1098,6 +1102,117 @@ full instructions.</p>
     }
     res.writeHead(200, { 'content-type': MIME[extOf(rel)] ?? 'application/octet-stream', 'content-length': body.length, 'x-content-type-options': 'nosniff' });
     return res.end(body);
+  }
+
+  // ---- accounts ------------------------------------------------------------------------------
+  // One human, one account, proved by GitHub. This record is created before any key exists and is
+  // the thing billing and eligibility hang off later, so it holds the GitHub identity rather than
+  // the key: a key can be rotated, an account cannot.
+  //
+  // The App manifest handed us a client_id but no client_secret, and a secret cannot be read back
+  // after creation, so the code-for-token exchange is unavailable. The device flow needs only the
+  // client_id, which is why it is the flow here. It also suits a CLI: print a short code, the human
+  // types it at github.com, the CLI polls.
+  if (method === 'POST' && path === '/auth/github/start') {
+    const app = operatorApp();
+    if (!app?.clientId)
+      return fail(res, 503, 'no_app', 'no GitHub App is registered, so nobody can sign in',
+        'operator: GET /github/app/new?admin=... once, then GET /github/selfcheck?admin=...');
+    const t = Date.now();
+    const hits = (ghHits.get(ip) ?? []).filter((x) => t - x < 3600_000);
+    if (hits.length >= 10) return fail(res, 429, 'rate_limited', 'ten sign-in attempts per hour per address', 'try later');
+    hits.push(t); ghHits.set(ip, hits);
+    const r = await fetch('https://github.com/login/device/code', {
+      method: 'POST',
+      headers: { accept: 'application/json', 'content-type': 'application/json' },
+      body: JSON.stringify({ client_id: app.clientId, scope: 'read:user' }),
+      signal: AbortSignal.timeout(20_000),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (j.error === 'device_flow_disabled')
+      return fail(res, 503, 'device_flow_disabled', 'GitHub has the device flow switched off for this App',
+        `enable Device Flow for ${app.slug} at https://github.com/settings/apps/${app.slug}`);
+    if (!j.device_code)
+      return fail(res, 502, 'github_unavailable', `GitHub answered ${r.status}${j.error ? `: ${j.error}` : ''}`, 'try again shortly');
+    return json(res, 200, {
+      login: j.verification_uri, code: j.user_code, deviceCode: j.device_code,
+      expiresIn: j.expires_in, interval: Math.max(Number(j.interval) || 5, 5),
+      note: 'open the URL and type the code; this call then hands back a key',
+    });
+  }
+
+  if (method === 'POST' && path === '/auth/github/poll') {
+    const body = await read(req);
+    const deviceCode = String(body.deviceCode ?? '');
+    if (!deviceCode) return fail(res, 400, 'bad_request', 'deviceCode is required', 'POST /auth/github/start first');
+    const app = operatorApp();
+    if (!app?.clientId) return fail(res, 503, 'no_app', 'no GitHub App is registered', 'operator: /github/app/new');
+    const r = await fetch('https://github.com/login/oauth/access_token', {
+      method: 'POST',
+      headers: { accept: 'application/json', 'content-type': 'application/json' },
+      body: JSON.stringify({
+        client_id: app.clientId, device_code: deviceCode,
+        grant_type: 'urn:ietf:params:oauth:grant-type:device_code',
+      }),
+      signal: AbortSignal.timeout(20_000),
+    });
+    const j = await r.json().catch(() => ({}));
+    // Still waiting on the human, which is the normal answer for the first few seconds
+    if (j.error === 'authorization_pending' || j.error === 'slow_down')
+      return json(res, 202, { pending: true, error: j.error });
+    if (j.error === 'expired_token') return fail(res, 410, 'expired', 'that sign-in code expired', 'run host-now login again');
+    if (j.error === 'access_denied') return fail(res, 403, 'denied', 'the sign-in was denied', 'run host-now login again');
+    if (!j.access_token)
+      return fail(res, 502, 'github_unavailable', `GitHub answered ${r.status}${j.error ? `: ${j.error}` : ''}`, 'try again shortly');
+
+    const u = await fetch('https://api.github.com/user', {
+      headers: { authorization: `Bearer ${j.access_token}`, accept: 'application/vnd.github+json', 'user-agent': 'host-now' },
+      signal: AbortSignal.timeout(20_000),
+    });
+    const me = await u.json().catch(() => ({}));
+    if (!me?.id) return fail(res, 502, 'github_identity', 'could not read the GitHub identity', 'try again');
+
+    // Eligibility. Zero today, one number later: the account age comes from GitHub, not from us.
+    const ageDays = (Date.now() - Date.parse(me.created_at ?? 0)) / 86_400_000;
+    if (MIN_GITHUB_AGE_DAYS > 0 && ageDays < MIN_GITHUB_AGE_DAYS)
+      return fail(res, 403, 'account_too_new',
+        `a GitHub account has to be ${MIN_GITHUB_AGE_DAYS} days old to sign in here`,
+        `this one is ${Math.floor(ageDays)} days old`);
+
+    const fresh = !store.accounts.some((a) => a.githubId === String(me.id));
+    let account = store.accounts.find((a) => a.githubId === String(me.id));
+    if (!account) {
+      const slug = String(me.login).toLowerCase().replace(/[^a-z0-9-]/g, '-').slice(0, 20);
+      let tenant = `gh-${slug}`;
+      if (store.accounts.some((a) => a.tenant === tenant)) tenant = `gh-${slug}-${randomBytes(2).toString('hex')}`;
+      account = {
+        accountId: 'acct_' + randomBytes(6).toString('hex'),
+        tenant, githubId: String(me.id), login: me.login, name: me.name ?? null,
+        githubCreatedAt: me.created_at ?? null, firstSeenAt: now(),
+        // billing hangs off the account, so the plan lives here and not on the key
+        plan: 'free', paidSince: null, invoiceRef: null,
+      };
+      store.accounts.push(account);
+      persist();
+      audit(account.accountId, 'account.create', account.login, 'ok', { githubId: account.githubId, ageDays: Math.floor(ageDays) });
+    } else {
+      account.login = me.login; account.name = me.name ?? null;
+      persist();
+    }
+
+    const { secret, rec } = mintKey({
+      label: `gh-${account.login}`, tenant: account.tenant, kind: 'registered',
+      scopes: ['sites:read', 'sites:write', 'sites:delete', 'static:write', 'db:read', 'db:write'],
+      ttlSeconds: 365 * 86400,
+    });
+    rec.accountId = account.accountId;
+    persist();
+    audit(rec.id, fresh ? 'key.github.first' : 'key.github', account.login, 'ok', { accountId: account.accountId });
+    return json(res, 201, {
+      secret, tenant: account.tenant, scopes: rec.scopes, expiresAt: rec.expiresAt,
+      account: { login: account.login, githubCreatedAt: account.githubCreatedAt, plan: account.plan, fresh },
+      note: 'this key is shown once. host-now connect stores it.',
+    });
   }
 
   // anonymous self-serve minting: no credentials, rate limited, static only
