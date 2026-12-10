@@ -9,7 +9,8 @@
 //   * a request with no live credentials produces a plan, not a mutation
 import { createServer } from 'node:http';
 import { createHash, randomBytes, createHmac, timingSafeEqual, createSign } from 'node:crypto';
-import selfsigned from 'selfsigned';
+import * as crypto from 'node:crypto';
+import * as acme from 'acme-client';
 import { readFileSync, writeFileSync, mkdirSync, existsSync, readdirSync, rmSync } from 'node:fs';
 import pg from 'pg';
 import { join } from 'node:path';
@@ -271,7 +272,7 @@ async function writeTraefikFile(path, config) {
 
 // Traefik terminates TLS here, so the database is spoken to in plaintext over the Docker network.
 // That is deliberate: it means the Postgres image needs no ssl=on, no certificate and no restart.
-async function exposeDb(site, db) {
+async function exposeDb(site, db, passthrough = false) {
   const host = `${site.name}-db.${DB_SUFFIX}`;
   const slug = site.name;
   const config = `# managed by host-now for site ${slug}. Do not edit; delete the site instead.
@@ -282,11 +283,11 @@ tcp:
         - websecure
       rule: HostSNI(\`${host}\`)
       service: ${slug}-db-service
-      # passthrough, not termination: the database holds its own certificate and speaks TLS
-      # itself, so the bytes are encrypted inside this host too. Terminating here would leave the
-      # Postgres protocol in clear text on a Docker network shared with unrelated projects.
+      # passthrough, not termination: the database holds its own publicly trusted certificate and
+      # speaks TLS itself, so the bytes are encrypted inside this host too. Terminating here would
+      # leave the Postgres protocol in clear text on a network shared with unrelated projects.
       tls:
-        passthrough: true
+        ${passthrough ? 'passthrough: true' : 'certResolver: letsencrypt'}
   services:
     ${slug}-db-service:
       loadBalancer:
@@ -297,12 +298,16 @@ tcp:
   return { host, ok: w.ok, status: w.status, reason: w.ok ? null : (w.body ?? '').slice(0, 200) };
 }
 
-// Postgres cannot be given a certificate by the platform unless the platform puts one in the
-// container, and the image refuses a key that is group- or world-readable. So one mounted script
-// writes the certificate, the key and a pg_hba that REJECTS unencrypted TCP, then hands over to the
-// image's own entrypoint. One file, because Dokploy's multi-file mounts were measured giving every
-// path the same content.
-function dbBootstrapScript(host, cert, key) {
+// A database that speaks TLS needs a certificate the CLIENT will accept. A self-signed one is
+// encrypted but every modern client rejects it by default (node-postgres treats sslmode=require as
+// verify-full), which turns a security fix into an outage. So the certificate is issued by Let's
+// Encrypt over DNS-01 through the Cloudflare API and is trusted by every stock trust store.
+//
+// Postgres also refuses a key that is readable by anyone else, and Dokploy will not mount several
+// files correctly (measured: every file mount in one service received the same content). So one
+// script carries the key, the chain and a pg_hba that rejects unencrypted TCP, then hands over to
+// the image's own entrypoint.
+function dbBootstrapScript(cert, key) {
   return `#!/bin/sh
 set -e
 umask 077
@@ -313,7 +318,7 @@ cat > /tmp/s.crt <<'HOSTNOW_CERT'
 ${cert.trim()}
 HOSTNOW_CERT
 cat > /tmp/hba.conf <<'HOSTNOW_HBA'
-# managed by host-now: no plaintext TCP, from anyone, including the application container
+# managed by host-now: TLS is required, so no plaintext Postgres travels this network
 local   all all trust
 hostssl all all all scram-sha-256
 hostnossl all all all reject
@@ -323,6 +328,84 @@ chmod 644 /tmp/s.crt /tmp/hba.conf
 chown postgres:postgres /tmp/s.key /tmp/s.crt /tmp/hba.conf
 exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/tmp/s.crt -c ssl_key_file=/tmp/s.key -c hba_file=/tmp/hba.conf
 `;
+}
+
+async function cfApi(path, method = 'GET', body) {
+  const token = process.env.HOSTERD_CF_TOKEN;
+  if (!token) throw Object.assign(new Error('no Cloudflare token configured'), { code: 'NO_CF_TOKEN' });
+  const r = await fetch(`https://api.cloudflare.com/client/v4${path}`, {
+    method,
+    headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+    body: body ? JSON.stringify(body) : undefined,
+    signal: AbortSignal.timeout(25_000),
+  });
+  return r.json();
+}
+
+// wait until a public resolver answers with the value we just published, because the certificate
+// authority asks the authoritative servers within seconds and a wrong answer burns an attempt
+async function dnsSawTxt(name, value, tries = 12) {
+  for (let i = 0; i < tries; i += 1) {
+    const r = await fetch(`https://1.1.1.1/dns-query?name=${encodeURIComponent(name)}&type=TXT`, {
+      headers: { accept: 'application/dns-json' },
+    }).then((x) => x.json()).catch(() => null);
+    const answers = (r?.Answer ?? []).map((a) => String(a.data).replace(/"/g, ''));
+    if (answers.includes(value)) return true;
+    await new Promise((done) => setTimeout(done, 3000));
+  }
+  return false;
+}
+
+// One certificate per database, for its own hostname. A wildcard would be fewer calls but its
+// private key would then sit in every customer's container, and any customer could impersonate any
+// other customer's hostname.
+async function issueDbCert(host) {
+  if (!store.acmeAccountKey) {
+    store.acmeAccountKey = await acme.crypto.createPrivateKey();
+    persist();
+  }
+  const zoneName = process.env.HOSTERD_CF_ZONE || 'abslm.nl';
+  const zone = await cfApi(`/zones?name=${encodeURIComponent(zoneName)}`);
+  const zoneId = zone?.result?.[0]?.id;
+  if (!zoneId) throw Object.assign(new Error(`cannot see zone ${zoneName}`), { code: 'NO_ZONE' });
+  const record = `_acme-challenge.${host}`;
+  const client = new acme.Client({
+    directoryUrl: process.env.HOSTERD_ACME_DIR || acme.directory.letsencrypt.production,
+    accountKey: store.acmeAccountKey,
+  });
+  const [key, csr] = await acme.crypto.createCsr({ commonName: host, altNames: [host] });
+  const created = [];
+  const cert = await client.auto({
+    csr,
+    email: process.env.HOSTERD_ACME_EMAIL || 'ops@abslm.nl',
+    termsOfServiceAgreed: true,
+    challengePriority: ['dns-01'],
+    challengeCreateFn: async (authz, challenge, keyAuthorization) => {
+      const made = await cfApi(`/zones/${zoneId}/dns_records`, 'POST',
+        { type: 'TXT', name: record, content: keyAuthorization, ttl: 60 });
+      if (!made?.success) {
+        // an identical record left by a failed attempt is not a failure, reuse it
+        const why = (made?.errors ?? []).map((e) => e.code).join(',');
+        if (why !== '81058') throw new Error(`dns create failed: ${why}`);
+      } else {
+        created.push(made.result.id);
+      }
+      await dnsSawTxt(record, keyAuthorization);
+    },
+    challengeRemoveFn: async () => {
+      for (const id of created) await cfApi(`/zones/${zoneId}/dns_records/${id}`, 'DELETE');
+    },
+  });
+  return { cert, key };
+}
+
+function certExpiry(pem) {
+  try {
+    const x509 = new crypto.X509Certificate(pem);
+    return new Date(x509.validTo).toISOString();
+  } catch {
+    return null;
+  }
 }
 
 async function retireDb(site) {
@@ -465,51 +548,53 @@ async function provisionServer(site) {
       persist();
       note('postgres.create');
       const dbHost = `${site.name}-db.${DB_SUFFIX}`;
-      // A certificate for this one hostname, minted here and never leaving the database. Valid for
-      // ten years because there is no ACME client inside the container to renew one, and a rotating
-      // certificate would break every client that pinned it.
-      const pems = selfsigned.generate([{ name: 'commonName', value: dbHost }], {
-        days: 3650, keySize: 2048, algorithm: 'sha256',
-        extensions: [
-          { name: 'subjectAltName', altNames: [{ type: 2, value: dbHost }] },
-          { name: 'basicConstraints', cA: true },
-        ],
-      });
-      // the image will not start with TLS unless it is told to, and it will not accept a key that
-      // is readable by anyone else. One script does both, and refuses plaintext TCP.
-      const mounted = await call('/mounts.create', {
-        serviceType: 'postgres', serviceId: madeDb.body.postgresId,
-        type: 'file', mountPath: '/certs/boot.sh',
-        content: dbBootstrapScript(dbHost, pems.cert, pems.private),
-      });
-      note(`db.mount:${mounted.status}`);
-      const cfg = await call('/postgres.update', {
-        postgresId: madeDb.body.postgresId, command: 'sh /certs/boot.sh',
-      });
-      note(`db.tls:${cfg.status}`);
+      // A certificate clients will actually accept. Nothing to distribute and nothing to pin: the
+      // chain is the same one every browser already trusts.
+      let material = null;
+      try {
+        material = await issueDbCert(dbHost);
+        note('db.cert:letsencrypt');
+      } catch (e) {
+        note(`db.cert:${e.code || 'failed'}`);
+      }
+      if (material) {
+        // one file, because Dokploy gives every file mount in a service the same content
+        const mounted = await call('/mounts.create', {
+          serviceType: 'postgres', serviceId: madeDb.body.postgresId,
+          type: 'file', mountPath: '/certs/boot.sh',
+          content: dbBootstrapScript(material.cert, material.key),
+        });
+        note(`db.mount:${mounted.status}`);
+        const cfg = await call('/postgres.update', {
+          postgresId: madeDb.body.postgresId, command: 'sh /certs/boot.sh',
+        });
+        note(`db.tls:${cfg.status}`);
+      }
       await call('/postgres.deploy', { postgresId: madeDb.body.postgresId });
       note('db.deploy');
       db = {
         postgresId: madeDb.body.postgresId,
         containerHost: madeDb.body.appName,
-        port: 5432,
+        port: 443,
         database: madeDb.body.databaseName,
         user: madeDb.body.databaseUser,
         password,
-        // Both URLs require TLS. The application speaks TLS to Postgres too: pg_hba rejects
-        // anything else, so the plaintext hop that used to exist inside this host is gone.
-        internalUrl: `postgresql://${madeDb.body.databaseUser}:${password}@${madeDb.body.appName}:5432/${madeDb.body.databaseName}?sslmode=require`,
+        // ONE url. The application uses this same one from inside the host, so there is no second
+        // path that skips verification and no plaintext connection to reason about.
+        internalUrl: `postgresql://${madeDb.body.databaseUser}:${password}@${dbHost}:443/${madeDb.body.databaseName}?sslmode=require`,
         externalUrl: null,
-        // the public half of the database's certificate, for sslmode=verify-full
-        caPem: pems.cert,
+        tlsMode: material ? 'end-to-end' : 'terminated-at-traefik',
+        certExpiresAt: material ? certExpiry(material.cert) : null,
         externalNote: 'pending: the 443 router is written below.',
       };
       // give it a public door on 443 so it works from a laptop, CI and any GUI client
-      const exposed = await exposeDb(site, db);
+      const exposed = await exposeDb(site, db, Boolean(material));
       if (exposed.ok) {
         db.externalHost = exposed.host;
         db.externalUrl = `postgresql://${db.user}:${db.password}@${exposed.host}:443/${db.database}?sslmode=require`;
-        db.externalNote = 'TLS end to end on 443. Use this from a laptop, CI or a GUI client; verify-full with caPem.';
+        db.externalNote = material
+          ? 'TLS ends at the database itself, with a certificate clients already trust. Nothing to install.'
+          : 'TLS ends at the proxy. Deploy again to retry the certificate.';
         note('db.expose:443');
       } else {
         note(`db.expose:${exposed.status}`);
@@ -708,10 +793,52 @@ async function redeploy(site) {
 }
 
 let polling = false;
+// A certificate is only useful while it is valid. This runs on the existing poll loop, so renewal
+// needs no cron of its own: thirty days before expiry the database gets a fresh one and is restarted.
+// The mount is recreated rather than edited, because mounts.update answers 200 and changes nothing.
+async function renewDbCerts() {
+  const token = process.env.HOSTERD_DOKPLOY_TOKEN;
+  if (!token) return;
+  const soon = Date.now() + 30 * 24 * 3600 * 1000;
+  for (const site of store.sites) {
+    const info = site.dbInfo;
+    if (!info || info.tlsMode !== 'end-to-end' || !info.certExpiresAt || !site.postgresId) continue;
+    if (new Date(info.certExpiresAt).getTime() > soon) continue;
+    const dbHost = `${site.name}-db.${DB_SUFFIX}`;
+    try {
+      const material = await issueDbCert(dbHost);
+      // one timestamp, so the file the command runs is the file we just wrote
+      const bootPath = `/certs/boot-${Date.now()}.sh`;
+      const mounted = await call('/mounts.create', {
+        serviceType: 'postgres', serviceId: site.postgresId,
+        type: 'file', mountPath: bootPath,
+        content: dbBootstrapScript(material.cert, material.key),
+      });
+      if (!mounted.ok) {
+        site.dbInfo.certRenewError = `mount ${mounted.status}`;
+        persist();
+        continue;
+      }
+      await call('/postgres.update', { postgresId: site.postgresId, command: `sh ${bootPath}` });
+      await call('/postgres.deploy', { postgresId: site.postgresId });
+      site.dbInfo.certExpiresAt = certExpiry(material.cert);
+      site.dbInfo.certRenewedAt = now();
+      delete site.dbInfo.certRenewError;
+      audit(site.tenant, 'db.renew', site.name, 'ok', { expires: site.dbInfo.certExpiresAt });
+      persist();
+    } catch (err) {
+      site.dbInfo.certRenewError = err?.code ?? err?.message ?? 'failed';
+      console.error(`renew ${site.name}:`, err?.message ?? err);
+      persist();
+    }
+  }
+}
+
 async function pollOnce() {
   if (polling) return;          // a slow poll must not stack up
   polling = true;
   try {
+    await renewDbCerts();
     const watched = store.sites.filter((s) => s.kind === 'server' && s.repo && s.appId && s.state !== 'stopped');
     // A private repo's push arrives as a signed webhook rather than a pollable public head, so
     // honour that flag first. It costs nothing for public repos, which never set it.
@@ -1340,18 +1467,6 @@ const RESERVED = new Set([
     const site = store.sites.find((s) => s.name === one[1] && (can(key, 'keys:admin') || s.tenant === key.tenant));
     if (!site) return fail(res, 404, 'no_site', 'unknown site', 'host-now status');
     return json(res, 200, redact(site));
-  }
-
-  // the public half of the database certificate, so a client can download it and pin it once
-  const oneDbCa = path.match(/^\/sites\/([a-z0-9-]+)\/db\/ca\.pem$/);
-  if (method === 'GET' && oneDbCa) {
-    if (!can(key, 'db:read') && !can(key, 'keys:admin'))
-      return fail(res, 403, 'scope', 'this key cannot read databases', 'ask for db:read');
-    const site = store.sites.find((s) => s.name === oneDbCa[1] && (can(key, 'keys:admin') || s.tenant === key.tenant));
-    if (!site) return fail(res, 404, 'no_site', 'unknown site', 'host-now status');
-    if (!site.dbInfo?.caPem) return fail(res, 404, 'no_database', `${site.name} has no database`, 'deploy with --db');
-    res.writeHead(200, { 'content-type': 'application/x-pem-file' });
-    return res.end(site.dbInfo.caPem);
   }
 
   const oneDb = path.match(/^\/sites\/([a-z0-9-]+)\/db$/);
