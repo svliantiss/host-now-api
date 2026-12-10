@@ -326,6 +326,7 @@ async function provisionServer(site) {
   // installation token; if they did not, the clone of a public repo needs nothing at all.
   let cloneAuth = null;
   const gh = (store.github ?? []).find((g) => g.tenant === site.tenant && g.installationId);
+  console.log('[diag] inside provisionServer, operatorApp =', typeof operatorApp);
   const ghApp = operatorApp();
   if (gh && ghApp?.pem) {
     const token = await mintInstallationToken(gh.installationId, ghApp.pem, ghApp.appId);
