@@ -21,9 +21,18 @@ const DB = join(HOME, 'hosterd.json');
 const ADMIN = process.env.HOSTERD_ADMIN_KEY ?? '';
 // A secret must survive a round trip without being printed by a GET. The key names are
 // useful for debugging ("is SECRET_TOKEN set?"); the values are not ours to echo back.
-const redact = (site) => site && site.env
-  ? { ...site, env: Object.fromEntries(Object.keys(site.env).map((k) => [k, "<set>"])) }
-  : site;
+// One serializer for anything that goes out in a listing. An env block and a database password are
+// secrets: a listing ends up in terminals and screenshots, so it shows only that they are set.
+const redact = (site) => {
+  if (!site) return site;
+  const out = { ...site };
+  if (out.env) out.env = Object.fromEntries(Object.keys(out.env).map((k) => [k, '<set>']));
+  if (out.dbInfo) {
+    const { password, ...rest } = out.dbInfo;
+    out.dbInfo = { ...rest, password: '<set>' };
+  }
+  return out;
+};
 
 const LIVE = process.env.HOSTERD_LIVE === '1' && Boolean(process.env.DOKPLOY_TOKEN);
 
@@ -218,23 +227,6 @@ async function teardownServer(site) {
   // the 443 router must go too, or the hostname keeps pointing at a container that no longer exists
   if (site.db) await retireDb(site);
   return { ok: app.ok, app: app.status, db: db?.status ?? null };
-}
-
-// A finished site owns two secrets: its environment block and its database password. Neither
-// belongs in a listing that ends up in a terminal screenshot or a shared screen. The single-site
-// read keeps the database password because it is the caller's own database and the only copy that
-// exists; the environment stays masked either way.
-function siteView(site, { secrets = false } = {}) {
-  const { env, dbInfo, ...rest } = site;
-  const view = {
-    ...rest,
-    env: env ? Object.fromEntries(Object.keys(env).map((k) => [k, '<set>'])) : null,
-  };
-  if (dbInfo) {
-    if (secrets) { view.dbInfo = dbInfo; }
-    else { const { password, ...safe } = dbInfo; view.dbInfo = safe; }
-  }
-  return view;
 }
 
 // ---- databases reach the internet on 443, never on 5432 ---------------------------------
@@ -1119,7 +1111,7 @@ const RESERVED = new Set([
     store.sites.push(site);
     persist();
     audit(key.id, 'site.create', name, 'ok', { kind: 'server', mode: 'background' });
-    json(res, 201, { site: siteView(site, { secrets: true }), provisioning: true });
+    json(res, 201, { site: redact(site), provisioning: true });
 
     provisionServer(site).then(async (made) => {
       if (!made.ok) {
@@ -1196,7 +1188,7 @@ const RESERVED = new Set([
   if (method === 'GET' && path === '/sites') {
     if (!can(key, 'sites:read')) return fail(res, 403, 'scope', 'this key cannot read sites');
     const own = key.tenant === '*' ? store.sites : store.sites.filter((s) => s.tenant === key.tenant);
-    return json(res, 200, own.map((s) => siteView(s)));
+    return json(res, 200, own.map(redact));
   }
 
   const one = path.match(/^\/sites\/([a-z0-9-]+)$/);
@@ -1205,6 +1197,18 @@ const RESERVED = new Set([
     const site = store.sites.find((s) => s.name === one[1] && (can(key, 'keys:admin') || s.tenant === key.tenant));
     if (!site) return fail(res, 404, 'no_site', 'unknown site', 'host-now status');
     return json(res, 200, redact(site));
+  }
+
+  const oneDb = path.match(/^\/sites\/([a-z0-9-]+)\/db$/);
+  if (method === 'GET' && oneDb) {
+    if (!can(key, 'db:read') && !can(key, 'keys:admin'))
+      return fail(res, 403, 'scope', 'this key cannot read databases', 'ask for db:read');
+    const site = store.sites.find((s) => s.name === oneDb[1] && (can(key, 'keys:admin') || s.tenant === key.tenant));
+    if (!site) return fail(res, 404, 'no_site', 'unknown site', 'host-now status');
+    if (!site.dbInfo) return fail(res, 404, 'no_database', `${site.name} has no database`, 'deploy with --db');
+    // The caller owns this database and this is the only copy of the password, so it is returned
+    // here and nowhere else.
+    return json(res, 200, { site: site.name, db: site.dbInfo });
   }
 
   if (method === 'DELETE' && one) {
