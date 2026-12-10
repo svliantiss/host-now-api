@@ -211,19 +211,28 @@ function planFor(site) {
 // name produced two backends on one router and Traefik answered 502 for both.
 async function teardownServer(site) {
   const token = process.env.HOSTERD_DOKPLOY_TOKEN;
-  if (!token || !site.appId) return { ok: true, skipped: !token ? 'no credentials' : 'no appId' };
+  if (!token) return { ok: true, skipped: 'no credentials' };
   const base = process.env.HOSTERD_DOKPLOY_API ?? 'https://dp.abslm.nl/api';
   const call = async (path, body) => {
-    const res = await fetch(base + path, {
-      method: 'POST',
-      headers: { 'x-api-key': token, 'content-type': 'application/json' },
-      body: JSON.stringify(body ?? {}),
-    });
-    return { status: res.status, ok: res.ok };
+    try {
+      const res = await fetch(base + path, {
+        method: 'POST',
+        headers: { 'x-api-key': token, 'content-type': 'application/json' },
+        body: JSON.stringify(body ?? {}),
+        signal: AbortSignal.timeout(60_000),
+      });
+      return { status: res.status, ok: res.ok };
+    } catch (err) {
+      return { status: 0, ok: false, reason: String(err?.message ?? err) };
+    }
   };
-  const app = await call('/application.delete', { applicationId: site.appId });
+  // A missing appId must not skip the database: that is precisely the half-built state where a
+  // provision failed after creating Postgres, and it is how dbtest6's database outlived its site.
+  const app = site.appId
+    ? await call('/application.delete', { applicationId: site.appId })
+    : { status: null, ok: true };
   let db = null;
-  if (site.db) db = await call('/postgres.remove', { postgresId: site.postgresId });
+  if (site.db && site.postgresId) db = await call('/postgres.remove', { postgresId: site.postgresId });
   // the 443 router must go too, or the hostname keeps pointing at a container that no longer exists
   if (site.db) await retireDb(site);
   return { ok: app.ok, app: app.status, db: db?.status ?? null };
@@ -246,12 +255,17 @@ async function writeTraefikFile(path, config) {
   const token = process.env.HOSTERD_DOKPLOY_TOKEN;
   if (!token) return { ok: false, status: 0, reason: 'no dokploy credentials configured' };
   const base = process.env.HOSTERD_DOKPLOY_API ?? 'https://dp.abslm.nl/api';
-  const res = await fetch(`${base}/settings.updateTraefikFile`, {
-    method: 'POST',
-    headers: { 'x-api-key': token, 'content-type': 'application/json' },
-    body: JSON.stringify({ path, traefikConfig: config }),
-  });
-  return { ok: res.ok, status: res.status, body: await res.text().catch(() => '') };
+  try {
+    const res = await fetch(`${base}/settings.updateTraefikFile`, {
+      method: 'POST',
+      headers: { 'x-api-key': token, 'content-type': 'application/json' },
+      body: JSON.stringify({ path, traefikConfig: config }),
+      signal: AbortSignal.timeout(30_000),
+    });
+    return { ok: res.ok, status: res.status, body: await res.text().catch(() => '') };
+  } catch (err) {
+    return { ok: false, status: 0, reason: String(err?.message ?? err) };
+  }
 }
 
 // Traefik terminates TLS here, so the database is spoken to in plaintext over the Docker network.
@@ -299,6 +313,14 @@ async function provisionServer(site) {
   if (!envId) return { ok: false, reason: 'HOSTERD_DOKPLOY_ENV_ID is not set' };
   const base = process.env.HOSTERD_DOKPLOY_API ?? 'https://dp.abslm.nl/api';
   const steps = [];
+  // Where the work actually got to. Without this a stalled provision is invisible: the only way to
+  // find out which call hung was to guess. It is persisted so the next request can read it, which
+  // is also what a customer needs in order to tell us where it stopped.
+  const note = (step) => {
+    note(step);
+    site.provisionSteps = steps.slice();
+    persist();
+  };
   // Every call needs a deadline. Without one a single stalled response left provisioning wedged
   // indefinitely: measured on dbtest6, which sat in "provisioning" for over six minutes while the
   // app it had already created never got its id recorded.
@@ -341,11 +363,11 @@ async function provisionServer(site) {
   let appId = made.body?.applicationId;
   if (!appId) appId = await appByName(site.name);
   if (!appId) return { ok: false, reason: `application.create: ${made.body?.message ?? made.status}`, steps };
-  if (made.status === 0) steps.push('application.create:adopted');
+  if (made.status === 0) note('application.create:adopted');
   // remember it on the record immediately: if a later step throws, the caller must still be able
   // to delete this container instead of leaving it running and unowned
   site.appId = appId;
-  steps.push('application.create');
+  note('application.create');
 
   // 2. where the code comes from. A public repo needs no credential at all, which is the
   //    simplest thing that works; a private one needs a deploy key.
@@ -379,7 +401,7 @@ async function provisionServer(site) {
       applicationId: appId, customGitUrl: url, customGitBranch: branch,
       customGitBuildPath: '/', watchPaths: [],
     });
-    steps.push(`saveGitProvider:${git.status}:${branch}`);
+    note(`saveGitProvider:${git.status}:${branch}`);
     site.branch = branch;
   }
 
@@ -389,14 +411,14 @@ async function provisionServer(site) {
     applicationId: appId, buildType: 'dockerfile', dockerfile: 'Dockerfile',
     dockerContextPath: '.', dockerBuildStage: '', herokuVersion: '', railpackVersion: '',
   });
-  steps.push(`saveBuildType:${build.status}`);
+  note(`saveBuildType:${build.status}`);
 
   // 4. a port for the container to listen on and be reached at
   await call('/application.saveEnvironment', {
     applicationId: appId, env: site.env ? Object.entries(site.env).map(([k, v]) => `${k}=${v}`).join('\n') : '',
     buildArgs: '', buildSecrets: '', createEnvFile: true,
   });
-  steps.push('saveEnvironment');
+  note('saveEnvironment');
 
   // 5. the hostname, with a certificate
   const host = site.host ?? `${site.name}.host.abslm.nl`;
@@ -404,11 +426,11 @@ async function provisionServer(site) {
     applicationId: appId, host, port: site.port ?? 3000, https: true,
     certificateType: 'letsencrypt', domainType: 'application', path: '/',
   });
-  steps.push(`domain.create:${dom.status}`);
+  note(`domain.create:${dom.status}`);
 
   // 6. build and start
   const dep = await call('/application.deploy', { applicationId: appId });
-  steps.push(`application.deploy:${dep.status}`);
+  note(`application.deploy:${dep.status}`);
 
   // 7. a database, when asked for. It lives on the same Docker network, so the application
   //    reaches it by container name. For the customer's laptop the box only accepts 22/80/443,
@@ -422,6 +444,9 @@ async function provisionServer(site) {
       databasePassword: password, environmentId: envId,
     });
     if (madeDb.body?.postgresId) {
+      // record the id before anything else can fail: an unrecorded database cannot be removed
+      site.postgresId = madeDb.body.postgresId;
+      persist();
       await call('/postgres.deploy', { postgresId: madeDb.body.postgresId });
       db = {
         postgresId: madeDb.body.postgresId,
@@ -435,7 +460,7 @@ async function provisionServer(site) {
         externalUrl: null,
         externalNote: 'pending: the 443 router is written below.',
       };
-      steps.push('postgres.create');
+      note('postgres.create');
       // Hand the app its own connection string. Without this `--db` created a database and told
       // nobody about it: the app booted with no DATABASE_URL and the customer had to paste the URL
       // in by hand, with no CLI command for it. Overwrites any placeholder the caller passed.
@@ -445,19 +470,19 @@ async function provisionServer(site) {
         env: Object.entries(appEnv).map(([k, v]) => `${k}=${v}`).join('\n'),
         buildArgs: '', buildSecrets: '', createEnvFile: true,
       });
-      steps.push('db.wire:DATABASE_URL');
+      note('db.wire:DATABASE_URL');
       // give it a public door on 443 so it works from a laptop, CI and any GUI client
       const exposed = await exposeDb(site, db);
       if (exposed.ok) {
         db.externalHost = exposed.host;
         db.externalUrl = `postgresql://${db.user}:${db.password}@${exposed.host}:443/${db.database}?sslmode=require`;
         db.externalNote = 'reachable from anywhere on 443 with TLS. Use this one from a laptop, CI or a GUI client.';
-        steps.push('db.expose:443');
+        note('db.expose:443');
       } else {
-        steps.push(`db.expose:${exposed.status}`);
+        note(`db.expose:${exposed.status}`);
       }
     } else {
-      steps.push(`postgres.create:${madeDb.status}`);
+      note(`postgres.create:${madeDb.status}`);
     }
   }
 
