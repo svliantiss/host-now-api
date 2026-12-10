@@ -299,22 +299,49 @@ async function provisionServer(site) {
   if (!envId) return { ok: false, reason: 'HOSTERD_DOKPLOY_ENV_ID is not set' };
   const base = process.env.HOSTERD_DOKPLOY_API ?? 'https://dp.abslm.nl/api';
   const steps = [];
-  const call = async (path, body) => {
-    const res = await fetch(base + path, {
-      method: 'POST',
-      headers: { 'x-api-key': token, 'content-type': 'application/json' },
-      body: JSON.stringify(body ?? {}),
-    });
-    const text = await res.text();
-    let parsed = {};
-    try { parsed = text ? JSON.parse(text) : {}; } catch { parsed = { raw: text.slice(0, 200) }; }
-    return { status: res.status, body: parsed };
+  // Every call needs a deadline. Without one a single stalled response left provisioning wedged
+  // indefinitely: measured on dbtest6, which sat in "provisioning" for over six minutes while the
+  // app it had already created never got its id recorded.
+  const call = async (path, body, ms = 60_000) => {
+    try {
+      const res = await fetch(base + path, {
+        method: 'POST',
+        headers: { 'x-api-key': token, 'content-type': 'application/json' },
+        body: JSON.stringify(body ?? {}),
+        signal: AbortSignal.timeout(ms),
+      });
+      const text = await res.text();
+      let parsed = {};
+      try { parsed = text ? JSON.parse(text) : {}; } catch { parsed = { raw: text.slice(0, 200) }; }
+      return { status: res.status, body: parsed };
+    } catch (err) {
+      return { status: 0, body: { message: String(err?.message ?? err) } };
+    }
+  };
+  // A create can succeed on the far side and still lose its response to a timeout. Adopt what is
+  // actually there by name rather than creating a second one and orphaning the first.
+  const appByName = async (name) => {
+    const r = await fetch(`${base}/project.all`, {
+      headers: { 'x-api-key': token }, signal: AbortSignal.timeout(20_000),
+    }).catch(() => null);
+    if (!r?.ok) return null;
+    const projects = await r.json().catch(() => null);
+    for (const proj of Array.isArray(projects) ? projects : []) {
+      for (const env of proj.environments ?? []) {
+        for (const app of env.applications ?? []) {
+          if (app.name === name || app.appName === name) return app.applicationId;
+        }
+      }
+    }
+    return null;
   };
 
   // 1. the application itself
   const made = await call('/application.create', { name: site.name, appName: site.name, environmentId: envId });
-  const appId = made.body?.applicationId;
+  let appId = made.body?.applicationId;
+  if (!appId) appId = await appByName(site.name);
   if (!appId) return { ok: false, reason: `application.create: ${made.body?.message ?? made.status}`, steps };
+  if (made.status === 0) steps.push('application.create:adopted');
   // remember it on the record immediately: if a later step throws, the caller must still be able
   // to delete this container instead of leaving it running and unowned
   site.appId = appId;
