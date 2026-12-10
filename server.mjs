@@ -251,6 +251,23 @@ async function teardownServer(site) {
 // Isolation is structural: HostSNI matches one name, so another tenant's database is invisible on
 // the same port. *.host.abslm.nl is a wildcard, so the hostname resolves with no DNS write.
 const DB_SUFFIX = process.env.HOSTERD_DB_SUFFIX ?? 'host.abslm.nl';
+
+// Every container runs under a hard ceiling, because a shared host is not a place where one
+// tenant decides how much CPU exists. An anonymous key gets one small machine; a registered
+// tenant gets enough for a real app without being able to starve the box. Both are tunable so
+// raising a paying customer ceiling does not need a code change.
+const MB = 1024 * 1024;
+const LIMITS = {
+  anon: {
+    memoryLimit: Number(process.env.HOSTERD_ANON_MB ?? 256) * MB,
+    cpuLimit: Number(process.env.HOSTERD_ANON_CPU ?? 0.25),
+  },
+  registered: {
+    memoryLimit: Number(process.env.HOSTERD_LIMIT_MB ?? 2048) * MB,
+    cpuLimit: Number(process.env.HOSTERD_LIMIT_CPU ?? 2),
+  },
+};
+const limitsFor = (key) => (key.kind === 'anon' ? LIMITS.anon : LIMITS.registered);
 const dbRouterFile = (slug) => `/etc/dokploy/traefik/dynamic/hostnow-db-${slug}.yml`;
 
 async function writeTraefikFile(path, config) {
@@ -474,10 +491,18 @@ async function provisionServer(site) {
   };
 
   // 1. the application itself
-  const made = await call('/application.create', { name: site.name, appName: site.name, environmentId: envId });
+  const made = await call('/application.create', {
+    name: site.name, appName: site.name, environmentId: envId,
+    ...(site.limits ?? {}),
+  });
   let appId = made.body?.applicationId;
   if (!appId) appId = await appByName(site.name);
   if (!appId) return { ok: false, reason: `application.create: ${made.body?.message ?? made.status}`, steps };
+  // create does not always carry the ceiling through, so state it once more against the real id
+  if (site.limits) {
+    const capped = await call('/application.update', { applicationId: appId, ...site.limits });
+    note(`limits:${site.limits.memoryLimit / MB}MB/${site.limits.cpuLimit}cpu:${capped.status}`);
+  }
   if (made.status === 0) note('application.create:adopted');
   // remember it on the record immediately: if a later step throws, the caller must still be able
   // to delete this container instead of leaving it running and unowned
@@ -1329,9 +1354,10 @@ const RESERVED = new Set([
 
   if (method === 'POST' && path === '/sites') {
     const staticOnly = !can(key, 'sites:write') && key.scopes.includes('static:write');
+    const anonServer = staticOnly && body.kind === 'server';
     if (!can(key, 'sites:write') && !staticOnly) return fail(res, 403, 'scope', 'this key cannot create sites', 'ask for sites:write');
     const body = await read(req);
-    const wantsStatic = staticOnly || body.kind === 'static';
+    const wantsStatic = body.kind === 'static' || (staticOnly && body.kind !== 'server');
     const name = body.name ?? generated();
     if (!NAME.test(name)) return fail(res, 400, 'bad_request', 'name must be 3-30 chars of a-z, 0-9 and hyphens');
     if (RESERVED.has(name)) return fail(res, 409, 'reserved', `${name} is reserved; pick another name`, 'try <your-project>-app or similar');
@@ -1342,6 +1368,12 @@ const RESERVED = new Set([
       return fail(res, 400, 'bad_request', "kind must be 'static' or 'server'");
     if (wantsStatic && (body.repo || body.db || body.build))
       return fail(res, 403, 'static_only', 'an anonymous key cannot build, run a server, or create a database', 'connect a GitHub identity for that');
+    // An anonymous key may run exactly one small machine from a public repo. No database: that
+    // needs an identity we can hold responsible, and disk is what costs us permanently.
+    if (anonServer && !body.repo)
+      return fail(res, 400, 'bad_request', 'a server needs a repo', 'kind:"server" with repo "owner/name"');
+    if (anonServer && body.db)
+      return fail(res, 403, 'db_needs_identity', 'a database needs a registered key, not an anonymous one', 'connect a GitHub identity to get databases');
     if (store.sites.some((s) => s.name === name)) return fail(res, 409, 'name_taken', `site ${name} already exists`);
     const owned = store.sites.filter((s) => s.tenant === key.tenant);
     const cap = staticOnly ? 1 : 3;
