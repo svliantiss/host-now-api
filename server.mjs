@@ -413,28 +413,12 @@ async function provisionServer(site) {
   });
   note(`saveBuildType:${build.status}`);
 
-  // 4. a port for the container to listen on and be reached at
-  await call('/application.saveEnvironment', {
-    applicationId: appId, env: site.env ? Object.entries(site.env).map(([k, v]) => `${k}=${v}`).join('\n') : '',
-    buildArgs: '', buildSecrets: '', createEnvFile: true,
-  });
-  note('saveEnvironment');
-
-  // 5. the hostname, with a certificate
-  const host = site.host ?? `${site.name}.host.abslm.nl`;
-  const dom = await call('/domain.create', {
-    applicationId: appId, host, port: site.port ?? 3000, https: true,
-    certificateType: 'letsencrypt', domainType: 'application', path: '/',
-  });
-  note(`domain.create:${dom.status}`);
-
-  // 6. build and start
-  const dep = await call('/application.deploy', { applicationId: appId });
-  note(`application.deploy:${dep.status}`);
-
-  // 7. a database, when asked for. It lives on the same Docker network, so the application
-  //    reaches it by container name. For the customer's laptop the box only accepts 22/80/443,
-  //    so the door is 443 through Traefik rather than a published 5432 that would be filtered.
+  // 4. the database first, when asked for. The application's environment has to be complete
+  // before it is built and started: Dokploy applies env at deploy time, so writing DATABASE_URL
+  // afterwards left the container crashing with 'DATABASE_URL is required' while the env block
+  // looked correct in the panel.
+  // It lives on the same Docker network, so the application reaches it by container name; the
+  // customer's laptop gets the 443 door through Traefik instead of a filtered 5432.
   let db = null;
   if (site.db) {
     const password = randomBytes(18).toString('base64url');
@@ -461,16 +445,6 @@ async function provisionServer(site) {
         externalNote: 'pending: the 443 router is written below.',
       };
       note('postgres.create');
-      // Hand the app its own connection string. Without this `--db` created a database and told
-      // nobody about it: the app booted with no DATABASE_URL and the customer had to paste the URL
-      // in by hand, with no CLI command for it. Overwrites any placeholder the caller passed.
-      const appEnv = { ...(site.env ?? {}), DATABASE_URL: db.internalUrl };
-      await call('/application.saveEnvironment', {
-        applicationId: appId,
-        env: Object.entries(appEnv).map(([k, v]) => `${k}=${v}`).join('\n'),
-        buildArgs: '', buildSecrets: '', createEnvFile: true,
-      });
-      note('db.wire:DATABASE_URL');
       // give it a public door on 443 so it works from a laptop, CI and any GUI client
       const exposed = await exposeDb(site, db);
       if (exposed.ok) {
@@ -485,6 +459,28 @@ async function provisionServer(site) {
       note(`postgres.create:${madeDb.status}`);
     }
   }
+
+  // 5. the environment, including the database URL when there is one
+  const fullEnv = { ...(site.env ?? {}), ...(db ? { DATABASE_URL: db.internalUrl } : {}) };
+  await call('/application.saveEnvironment', {
+    applicationId: appId,
+    env: Object.entries(fullEnv).map(([k, v]) => `${k}=${v}`).join('\n'),
+    buildArgs: '', buildSecrets: '', createEnvFile: true,
+  });
+
+  note(`saveEnvironment${db ? '+DATABASE_URL' : ''}`);
+  // 6. the hostname, with a certificate
+  const host = site.host ?? `${site.name}.host.abslm.nl`;
+  const dom = await call('/domain.create', {
+    applicationId: appId, host, port: site.port ?? 3000, https: true,
+    certificateType: 'letsencrypt', domainType: 'application', path: '/',
+  });
+  note(`domain.create:${dom.status}`);
+
+  // 7. build and start, with every environment variable already in place
+  const dep = await call('/application.deploy', { applicationId: appId });
+  note(`application.deploy:${dep.status}`);
+
 
   return { ok: true, appId, host, url: `https://${host}`, db, steps };
 }
