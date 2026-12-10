@@ -1145,13 +1145,16 @@ full instructions.</p>
     const hits = (ghHits.get(ip) ?? []).filter((x) => t - x < 3600_000);
     if (hits.length >= 10) return fail(res, 429, 'rate_limited', 'ten sign-in attempts per hour per address', 'try later');
     hits.push(t); ghHits.set(ip, hits);
+    const tg = Date.now(); console.error('ghstart: begin');
     const r = await fetch('https://github.com/login/device/code', {
       method: 'POST',
       headers: { accept: 'application/json', 'content-type': 'application/json' },
       body: JSON.stringify({ client_id: app.clientId, scope: 'read:user' }),
       signal: AbortSignal.timeout(20_000),
     });
+    console.error('ghstart: headers', Date.now() - tg);
     const j = await r.json().catch(() => ({}));
+    console.error('ghstart: body', Date.now() - tg, JSON.stringify(j).slice(0, 100));
     if (j.error === 'device_flow_disabled')
       return fail(res, 503, 'device_flow_disabled', 'GitHub has the device flow switched off for this App',
         `enable Device Flow for ${app.slug} at https://github.com/settings/apps/${app.slug}`);
