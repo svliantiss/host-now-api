@@ -215,7 +215,67 @@ async function teardownServer(site) {
   const app = await call('/application.delete', { applicationId: site.appId });
   let db = null;
   if (site.db) db = await call('/postgres.remove', { postgresId: site.postgresId });
+  // the 443 router must go too, or the hostname keeps pointing at a container that no longer exists
+  if (site.db) await retireDb(site);
   return { ok: app.ok, app: app.status, db: db?.status ?? null };
+}
+
+// ---- databases reach the internet on 443, never on 5432 ---------------------------------
+// This host accepts 22/80/443 inbound and nothing else; a Docker-published port is filtered too
+// (measured: a database publishing 0.0.0.0:15432 is unreachable). So the only road out is the
+// entrypoint Traefik already owns. A TCP router matches ONE exact hostname via HostSNI and lets
+// Traefik terminate TLS, then forwards the plaintext Postgres protocol to the container. The
+// database therefore never listens on the internet and needs no SSL configuration of its own, and
+// a customer gets an ordinary connection string that Prisma, psql, CI and any GUI client accept.
+//   postgresql://user:pass@<name>-db.host.abslm.nl:443/<db>?sslmode=require
+// Isolation is structural: HostSNI matches one name, so another tenant's database is invisible on
+// the same port. *.host.abslm.nl is a wildcard, so the hostname resolves with no DNS write.
+const DB_SUFFIX = process.env.HOSTERD_DB_SUFFIX ?? 'host.abslm.nl';
+const dbRouterFile = (slug) => `/etc/dokploy/traefik/dynamic/hostnow-db-${slug}.yml`;
+
+async function writeTraefikFile(path, config) {
+  const token = process.env.HOSTERD_DOKPLOY_TOKEN;
+  if (!token) return { ok: false, status: 0, reason: 'no dokploy credentials configured' };
+  const base = process.env.HOSTERD_DOKPLOY_API ?? 'https://dp.abslm.nl/api';
+  const res = await fetch(`${base}/settings.updateTraefikFile`, {
+    method: 'POST',
+    headers: { 'x-api-key': token, 'content-type': 'application/json' },
+    body: JSON.stringify({ path, traefikConfig: config }),
+  });
+  return { ok: res.ok, status: res.status, body: await res.text().catch(() => '') };
+}
+
+// Traefik terminates TLS here, so the database is spoken to in plaintext over the Docker network.
+// That is deliberate: it means the Postgres image needs no ssl=on, no certificate and no restart.
+async function exposeDb(site, db) {
+  const host = `${site.name}-db.${DB_SUFFIX}`;
+  const slug = site.name;
+  const config = `# managed by host-now for site ${slug}. Do not edit; delete the site instead.
+tcp:
+  routers:
+    ${slug}-db-router:
+      entryPoints:
+        - websecure
+      rule: HostSNI(\`${host}\`)
+      service: ${slug}-db-service
+      tls:
+        certResolver: letsencrypt
+  services:
+    ${slug}-db-service:
+      loadBalancer:
+        servers:
+          - address: ${db.containerHost}:5432
+`;
+  const w = await writeTraefikFile(dbRouterFile(slug), config);
+  return { host, ok: w.ok, status: w.status, reason: w.ok ? null : (w.body ?? '').slice(0, 200) };
+}
+
+async function retireDb(site) {
+  return writeTraefikFile(
+    dbRouterFile(site.name),
+    `# retired: site ${site.name} was deleted. Defines no router and no service.
+`,
+  );
 }
 
 // ---- live: provision a real container on the origin host -------------------------------
@@ -312,9 +372,8 @@ async function provisionServer(site) {
   steps.push(`application.deploy:${dep.status}`);
 
   // 7. a database, when asked for. It lives on the same Docker network, so the application
-  //    reaches it by container name. It is NOT published to the internet: the box only
-  //    accepts 22/80/443 from outside, so a port on 5432 would be filtered anyway. Saying
-  //    "here is your URL" while it is unreachable from their laptop would be a lie.
+  //    reaches it by container name. For the customer's laptop the box only accepts 22/80/443,
+  //    so the door is 443 through Traefik rather than a published 5432 that would be filtered.
   let db = null;
   if (site.db) {
     const password = randomBytes(18).toString('base64url');
@@ -335,9 +394,19 @@ async function provisionServer(site) {
         // what the app should put in DATABASE_URL
         internalUrl: `postgresql://${madeDb.body.databaseUser}:${password}@${madeDb.body.appName}:5432/${madeDb.body.databaseName}`,
         externalUrl: null,
-        externalNote: 'not reachable from outside the host: ports other than 22/80/443 are filtered.',
+        externalNote: 'pending: the 443 router is written below.',
       };
       steps.push('postgres.create');
+      // give it a public door on 443 so it works from a laptop, CI and any GUI client
+      const exposed = await exposeDb(site, db);
+      if (exposed.ok) {
+        db.externalHost = exposed.host;
+        db.externalUrl = `postgresql://${db.user}:${db.password}@${exposed.host}:443/${db.database}?sslmode=require`;
+        db.externalNote = 'reachable from anywhere on 443 with TLS. Use this one from a laptop, CI or a GUI client.';
+        steps.push('db.expose:443');
+      } else {
+        steps.push(`db.expose:${exposed.status}`);
+      }
     } else {
       steps.push(`postgres.create:${madeDb.status}`);
     }
