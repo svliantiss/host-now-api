@@ -436,6 +436,16 @@ async function provisionServer(site) {
         externalNote: 'pending: the 443 router is written below.',
       };
       steps.push('postgres.create');
+      // Hand the app its own connection string. Without this `--db` created a database and told
+      // nobody about it: the app booted with no DATABASE_URL and the customer had to paste the URL
+      // in by hand, with no CLI command for it. Overwrites any placeholder the caller passed.
+      const appEnv = { ...(site.env ?? {}), DATABASE_URL: db.internalUrl };
+      await call('/application.saveEnvironment', {
+        applicationId: appId,
+        env: Object.entries(appEnv).map(([k, v]) => `${k}=${v}`).join('\n'),
+        buildArgs: '', buildSecrets: '', createEnvFile: true,
+      });
+      steps.push('db.wire:DATABASE_URL');
       // give it a public door on 443 so it works from a laptop, CI and any GUI client
       const exposed = await exposeDb(site, db);
       if (exposed.ok) {
