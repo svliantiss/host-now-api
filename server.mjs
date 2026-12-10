@@ -493,14 +493,19 @@ async function provisionServer(site) {
   // 1. the application itself
   const made = await call('/application.create', {
     name: site.name, appName: site.name, environmentId: envId,
-    ...(site.limits ?? {}),
+    ...(site.limits ? { memoryLimit: String(site.limits.memoryLimit), cpuLimit: String(site.limits.cpuLimit) } : {}),
   });
   let appId = made.body?.applicationId;
   if (!appId) appId = await appByName(site.name);
   if (!appId) return { ok: false, reason: `application.create: ${made.body?.message ?? made.status}`, steps };
   // create does not always carry the ceiling through, so state it once more against the real id
   if (site.limits) {
-    const capped = await call('/application.update', { applicationId: appId, ...site.limits });
+    // Dokploy validates these as strings, not numbers
+    const capped = await call('/application.update', {
+      applicationId: appId,
+      memoryLimit: String(site.limits.memoryLimit),
+      cpuLimit: String(site.limits.cpuLimit),
+    });
     note(`limits:${site.limits.memoryLimit / MB}MB/${site.limits.cpuLimit}cpu:${capped.status}`);
   }
   if (made.status === 0) note('application.create:adopted');
@@ -1391,6 +1396,8 @@ const RESERVED = new Set([
       // A database must be asked for. Defaulting to true provisioned Postgres for
       // every site, including ones that only ever serve files.
       db: wantsStatic ? false : Boolean(body.db ?? false),
+      // stamped at creation: the ceiling cannot drift if the env changes later
+      limits: wantsStatic ? null : limitsFor(key),
       // Environment for a server. Kept on the record so a redeploy re-applies it, and never
       // written back out in a GET, so a shared screen does not leak a secret.
       env: wantsStatic ? null : (body.env && typeof body.env === 'object' ? body.env : null),
