@@ -615,6 +615,13 @@ async function pollOnce() {
 }
 
 const server = createServer(async (req, res) => {
+  // Declared before the guard: the guard decides its budget from the route, so reading `method`
+  // below it threw "Cannot access 'method' before initialization" on every single request and the
+  // API answered nothing at all. Order here is load-bearing.
+  const url = new URL(req.url ?? '/', 'http://hosterd');
+  const path = url.pathname;
+  const method = req.method ?? 'GET';
+
   // A thrown error inside the handler used to leave the client waiting forever, because nothing
   // responded and the exception only reached process.on('uncaughtException'). No route may hang.
   // Provisioning a container is not a 30-second job: create the app, bind the repo, create and
@@ -632,10 +639,6 @@ const server = createServer(async (req, res) => {
     } catch { /* socket already gone */ }
   }, guardMs);
   res.on('close', () => clearTimeout(guard));
-
-  const url = new URL(req.url ?? '/', 'http://hosterd');
-  const path = url.pathname;
-  const method = req.method ?? 'GET';
 
   const presented = req.headers['x-hosterd-master'] ?? bearer(req);
   const masterOk = MASTER.length > 0 && presented === MASTER;
