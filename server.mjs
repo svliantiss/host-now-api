@@ -1354,9 +1354,11 @@ const RESERVED = new Set([
 
   if (method === 'POST' && path === '/sites') {
     const staticOnly = !can(key, 'sites:write') && key.scopes.includes('static:write');
-    const anonServer = staticOnly && body.kind === 'server';
     if (!can(key, 'sites:write') && !staticOnly) return fail(res, 403, 'scope', 'this key cannot create sites', 'ask for sites:write');
     const body = await read(req);
+    // body must exist before this is evaluated; reading it a line early threw and left the request
+    // hanging with no reply at all, which looks like a network fault rather than a bug
+    const anonServer = staticOnly && body.kind === 'server';
     const wantsStatic = body.kind === 'static' || (staticOnly && body.kind !== 'server');
     const name = body.name ?? generated();
     if (!NAME.test(name)) return fail(res, 400, 'bad_request', 'name must be 3-30 chars of a-z, 0-9 and hyphens');
