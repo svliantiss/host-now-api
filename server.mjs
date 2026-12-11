@@ -45,6 +45,11 @@ const ghHits = new Map(); // ip -> [timestamps] for the sign-in front door
 // Sign-in eligibility. 0 means anyone with a GitHub account; raise it later to require accounts
 // older than N days without touching the flow itself.
 const MIN_GITHUB_AGE_DAYS = Number(process.env.HOSTERD_MIN_GITHUB_AGE_DAYS ?? 0);
+// Tenants allowed past the standard site allowance. Empty by default, because "unlimited" is a
+// commercial decision about one customer, not a property of the product: naming a tenant here is
+// the whole of it, and removing the name puts the cap straight back.
+const NO_QUOTA = new Set(String(process.env.HOSTERD_NO_QUOTA ?? '')
+  .split(',').map((x) => x.trim()).filter(Boolean));
 
 // ---- store ---------------------------------------------------------------
 function blank() { return { version: 1, tenants: [], keys: [], sites: [], audit: [], github: [], githubApp: null, stateSecret: null, accounts: [] }; }
@@ -1587,7 +1592,7 @@ const RESERVED = new Set([
       return fail(res, 403, 'db_needs_identity', 'a database needs a registered key, not an anonymous one', 'connect a GitHub identity to get databases');
     if (store.sites.some((s) => s.name === name)) return fail(res, 409, 'name_taken', `site ${name} already exists`);
     const owned = store.sites.filter((s) => s.tenant === key.tenant);
-    const cap = staticOnly ? 1 : 3;
+    const cap = staticOnly ? 1 : (NO_QUOTA.has(key.tenant) ? Infinity : 3);
     if (owned.length >= cap && !can(key, 'keys:admin'))
       return fail(res, 429, 'quota', staticOnly ? 'one anonymous site per key' : 'three sites per tenant at this stage', 'host-now down <name> first');
 
