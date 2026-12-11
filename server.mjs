@@ -1793,6 +1793,24 @@ const RESERVED = new Set([
     return json(res, 200, { site, files: result.written.length, bytes: result.total, url: site.url, publicServing, publicError, domain, preview: `/s/${site.name}/` });
   }
 
+  // Retry a server deploy without inventing a commit. A failed build used to be a dead end for the
+  // customer: the only trigger left was a push. This also re-mints the clone token, so it repairs
+  // the "token expired, clone refused" failure that has nothing to do with their code.
+  const deployNow = path.match(/^\/sites\/([a-z0-9-]+)\/deploy$/);
+  if (method === 'POST' && deployNow) {
+    if (!can(key, 'sites:write')) return fail(res, 403, 'scope', 'this key cannot deploy', 'this key needs sites:write');
+    const site = store.sites.find((s) => s.name === deployNow[1] && (can(key, 'keys:admin') || s.tenant === key.tenant));
+    if (!site) return fail(res, 404, 'no_site', 'unknown site', 'host-now status');
+    if (site.kind !== 'server') return fail(res, 400, 'not_a_server', 'a static site is republished, not deployed', 'host-now republish');
+    if (!site.appId) return fail(res, 400, 'not_provisioned', 'this site has no container yet', 'host-now web <name> <owner/repo>');
+    const r = await redeploy(site);
+    if (!r.ok) return fail(res, 502, 'deploy_failed', r.reason ?? `the container platform answered ${r.status}`, 'check the build log, then retry');
+    site.state = 'deploying';
+    persist();
+    audit(key.id, 'site.deploy', site.name, 'ok', { appId: site.appId });
+    return json(res, 200, { site: site.name, ok: true, status: r.status, note: 'building; host-now status follows it' });
+  }
+
   const stop = path.match(/^\/sites\/([a-z0-9-]+)\/stop$/);
   if (method === 'POST' && stop) {
     if (!can(key, 'sites:write')) return fail(res, 403, 'scope', 'this key cannot stop sites');
