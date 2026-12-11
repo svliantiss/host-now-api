@@ -811,10 +811,33 @@ async function headSha(repo, branch) {
   } catch { return null; }
 }
 
+// A GitHub installation token lives for one hour, and the clone URL carrying it is stored on the
+// Dokploy application. So a deploy tomorrow reuses a token minted today and dies with
+// "Invalid username or token" - which is exactly how linqyou-app failed on 2026-12-10 while its
+// build had succeeded the day before. Every deploy re-points the URL with a fresh token first.
+async function refreshCloneAuth(site) {
+  if (!site?.repo || !site.appId) return { ok: true, skipped: 'no repo' };
+  const gh = (store.github ?? []).find((g) => g.tenant === site.tenant && g.installationId);
+  if (!gh) return { ok: true, skipped: 'public repo' };
+  const ghApp = operatorApp();
+  if (!ghApp?.pem) return { ok: false, reason: 'no App private key on this instance' };
+  const fresh = await mintInstallationToken(gh.installationId, ghApp.pem, ghApp.appId);
+  if (!fresh) return { ok: false, reason: 'GitHub refused an installation token' };
+  const url = `https://x-access-token:${fresh}@github.com/${site.repo}.git`;
+  const r = await call('/application.saveGitProvider', {
+    applicationId: site.appId, customGitUrl: url, customGitBranch: site.branch ?? 'main',
+    customGitBuildPath: '/', watchPaths: [],
+  });
+  if (r.status !== 200) return { ok: false, reason: `saveGitProvider ${r.status}` };
+  return { ok: true, refreshed: true };
+}
+
 async function redeploy(site) {
   const token = process.env.HOSTERD_DOKPLOY_TOKEN;
   if (!token || !site.appId) return { ok: false, reason: 'no credentials or no appId' };
   const base = process.env.HOSTERD_DOKPLOY_API ?? 'https://dp.abslm.nl/api';
+  const auth = await refreshCloneAuth(site);
+  if (!auth.ok) return { ok: false, reason: `clone auth: ${auth.reason}` };
   try {
     const res = await fetch(base + '/application.deploy', {
       method: 'POST',
