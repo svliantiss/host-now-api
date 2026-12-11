@@ -1352,6 +1352,67 @@ full instructions.</p>
     return json(res, 200, { tenant: rec.tenant, scopes: rec.scopes, expiresAt: rec.expiresAt, id: rec.id });
   }
 
+  // ---- accounts -------------------------------------------------------------------------------
+  // An account is the durable link between a GitHub identity and a workspace. A first login creates
+  // one with a tenant derived from the login (gh-<login>), and that tenant is EMPTY, because the name
+  // is all the flow can derive. A workspace that already existed, whether created by hand through
+  // /keys or before accounts were a concept, has no account row, so the flow cannot find it and the
+  // customer logs in to a second, empty workspace. Linking is therefore an explicit operator act,
+  // keyed on the immutable githubId: logins get renamed, and two different logins can slug to the
+  // same tenant name, so the login must never be the key.
+  if (method === 'GET' && path === '/accounts') {
+    if (!isAdmin) return fail(res, 401, 'admin_required', 'admin key required');
+    return json(res, 200, store.accounts);
+  }
+  if (method === 'POST' && path === '/accounts/link') {
+    if (!isAdmin) return fail(res, 401, 'admin_required', 'admin key required');
+    const body = await read(req);
+    const tenant = String(body.tenant ?? '').trim();
+    if (!tenant)
+      return fail(res, 400, 'bad_request', 'tenant is required', 'the workspace this login should see, e.g. {"login":"octocat","tenant":"kappetein"}');
+    // Refuse a tenant that owns nothing: a typo here would mint a login that sees an empty workspace
+    // and looks, from the customer's side, exactly like a broken product.
+    const owns = store.keys.some((k) => k.tenant === tenant) || store.sites.some((s) => s.tenant === tenant);
+    if (!owns)
+      return fail(res, 404, 'no_tenant', `no key or site in this store belongs to tenant ${tenant}`, 'check the spelling, or create something for that tenant first');
+    let githubId = body.githubId ? String(body.githubId) : null;
+    let login = body.login ? String(body.login).trim() : null;
+    let known = null;
+    if (!githubId) {
+      if (!login) return fail(res, 400, 'bad_request', 'login or githubId is required', '{"login":"octocat","tenant":"kappetein"}');
+      const r = await fetch(`https://api.github.com/users/${encodeURIComponent(login)}`, {
+        headers: { accept: 'application/vnd.github+json', 'user-agent': 'host-now' },
+        signal: AbortSignal.timeout(15_000),
+      });
+      if (r.status === 404) return fail(res, 404, 'no_user', `GitHub has no user named ${login}`);
+      if (!r.ok) return fail(res, 502, 'github_failed', `GitHub answered ${r.status} for /users/${login}`);
+      known = await r.json();
+      githubId = String(known.id);
+      login = known.login;
+    }
+    let account = store.accounts.find((a) => a.githubId === githubId);
+    // Re-pointing an account that already owns sites would orphan those sites with no owner and no
+    // way to see them. Make that an explicit decision instead of a silent side effect.
+    if (account && account.tenant !== tenant && store.sites.some((s) => s.tenant === account.tenant))
+      return fail(res, 409, 'tenant_has_sites', `account ${account.accountId} already owns sites under ${account.tenant}`, 'move or delete those sites first');
+    const created = !account;
+    if (account) {
+      account.tenant = tenant;
+      if (login) account.login = login;
+    } else {
+      account = {
+        accountId: 'acct_' + randomBytes(6).toString('hex'),
+        tenant, githubId, login, name: known?.name ?? null,
+        githubCreatedAt: known?.created_at ?? null, firstSeenAt: now(),
+        plan: 'free', paidSince: null, invoiceRef: null,
+      };
+      store.accounts.push(account);
+    }
+    persist();
+    audit(account.accountId, created ? 'account.link.create' : 'account.link.update', login ?? githubId, 'ok', { tenant });
+    return json(res, 200, { accountId: account.accountId, tenant: account.tenant, githubId: account.githubId, login: account.login, created });
+  }
+
 // ---- GitHub App login -------------------------------------------------------------------------
 // Design: ONE App is registered once, by the operator. Each customer then "logs in with GitHub" by
 // INSTALLING that App on the repositories they choose. The installation is the grant: it is visible
