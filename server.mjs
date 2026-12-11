@@ -1377,6 +1377,34 @@ full instructions.</p>
     if (!isAdmin) return fail(res, 401, 'admin_required', 'admin key required');
     return json(res, 200, store.accounts);
   }
+  // Somebody who already holds a key and then signs in with GitHub must land on the workspace that key
+  // belongs to. Without this the login invents gh-<login>, which is empty and separately quota'd, and the
+  // key's workspace looks lost. Both halves are the proof: the bearer key is the workspace they control,
+  // the key the login just issued is the identity they just proved. This is the only route that moves an
+  // account between tenants, so it takes a tenant key, never the master key on its own.
+  if (method === 'POST' && path === '/accounts/claim') {
+    const body = await read(req);
+    const other = resolveKey(String(body.key ?? '').trim() || null);
+    if (!other)
+      return fail(res, 400, 'no_key', 'send the key the login just issued', 'host-now login does this for you');
+    if (other.tenant === key.tenant)
+      return json(res, 200, { tenant: key.tenant, already: true, accountId: other.accountId ?? null });
+    const account = (other.accountId ? store.accounts.find((a) => a.accountId === other.accountId) : null)
+      ?? store.accounts.find((a) => a.tenant === other.tenant);
+    if (!account)
+      return fail(res, 404, 'no_account', 'that key is not tied to a signed-in account', 'sign in first: host-now login');
+    if (store.sites.some((s) => s.tenant === account.tenant))
+      return fail(res, 409, 'tenant_has_sites', `account ${account.accountId} already owns sites under ${account.tenant}`,
+        'move the sites first; no route moves sites between tenants');
+    // The key that carried the identity is spent: leaving it live would give one person two valid keys
+    // for two tenants, which is the duplicate workspace this route exists to prevent.
+    const from = account.tenant;
+    account.tenant = key.tenant;
+    other.revokedAt = now();
+    persist();
+    audit(key.id, 'account.claim', account.login ?? account.accountId, 'ok', { from, to: key.tenant });
+    return json(res, 200, { tenant: key.tenant, accountId: account.accountId, login: account.login ?? null, from });
+  }
   if (method === 'POST' && path === '/accounts/link') {
     if (!isAdmin) return fail(res, 401, 'admin_required', 'admin key required');
     const body = await read(req);
