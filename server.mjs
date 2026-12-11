@@ -2035,7 +2035,7 @@ const RESERVED = new Set([
     persist();
     audit(key.id, 'site.env', site.name, 'ok', { set: Object.keys(set), unset, deployed: dep.ok });
     return json(res, 200, {
-      site: site.name, set: Object.keys(set), unset, env: Object.keys(merged), deployed: dep.ok,
+      site: site.name, changed: true, set: Object.keys(set), unset, env: Object.keys(merged), deployed: dep.ok,
       note: dep.ok
         ? 'rebuilding with the new environment; the database and every hostname are untouched'
         : 'saved, but the redeploy was refused; run host-now deploy ' + site.name,
