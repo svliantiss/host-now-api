@@ -1383,12 +1383,15 @@ full instructions.</p>
   // the key the login just issued is the identity they just proved. This is the only route that moves an
   // account between tenants, so it takes a tenant key, never the master key on its own.
   if (method === 'POST' && path === '/accounts/claim') {
+    // The shared `key` is resolved later in this handler, so this route resolves its own bearer.
+    const mine = resolveKey(bearer(req));
+    if (!mine) return fail(res, 401, 'key_rejected', 'claiming needs a tenant key');
     const body = await read(req);
     const other = resolveKey(String(body.key ?? '').trim() || null);
     if (!other)
       return fail(res, 400, 'no_key', 'send the key the login just issued', 'host-now login does this for you');
-    if (other.tenant === key.tenant)
-      return json(res, 200, { tenant: key.tenant, already: true, accountId: other.accountId ?? null });
+    if (other.tenant === mine.tenant)
+      return json(res, 200, { tenant: mine.tenant, already: true, accountId: other.accountId ?? null });
     const account = (other.accountId ? store.accounts.find((a) => a.accountId === other.accountId) : null)
       ?? store.accounts.find((a) => a.tenant === other.tenant);
     if (!account)
@@ -1399,11 +1402,11 @@ full instructions.</p>
     // The key that carried the identity is spent: leaving it live would give one person two valid keys
     // for two tenants, which is the duplicate workspace this route exists to prevent.
     const from = account.tenant;
-    account.tenant = key.tenant;
+    account.tenant = mine.tenant;
     other.revokedAt = now();
     persist();
-    audit(key.id, 'account.claim', account.login ?? account.accountId, 'ok', { from, to: key.tenant });
-    return json(res, 200, { tenant: key.tenant, accountId: account.accountId, login: account.login ?? null, from });
+    audit(mine.id, 'account.claim', account.login ?? account.accountId, 'ok', { from, to: mine.tenant });
+    return json(res, 200, { tenant: mine.tenant, accountId: account.accountId, login: account.login ?? null, from });
   }
   if (method === 'POST' && path === '/accounts/link') {
     if (!isAdmin) return fail(res, 401, 'admin_required', 'admin key required');
