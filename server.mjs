@@ -272,6 +272,10 @@ const LIMITS = {
   },
 };
 const limitsFor = (key) => (key.kind === 'anon' ? LIMITS.anon : LIMITS.registered);
+// Dokploy hands cpuLimit straight to Docker as NanoCPUs. Sending "2" for two CPUs produced
+// "invalid cpu value 2e-09", and sending "0.25" was worse: JSON coerced it to 0, which means "no
+// limit at all", so an anonymous container ran completely uncapped. Always send nanoseconds.
+const nanoCpu = (cpu) => String(Math.round(Number(cpu) * 1_000_000_000));
 const dbRouterFile = (slug) => `/etc/dokploy/traefik/dynamic/hostnow-db-${slug}.yml`;
 
 async function writeTraefikFile(path, config) {
@@ -497,7 +501,7 @@ async function provisionServer(site) {
   // 1. the application itself
   const made = await call('/application.create', {
     name: site.name, appName: site.name, environmentId: envId,
-    ...(site.limits ? { memoryLimit: String(site.limits.memoryLimit), cpuLimit: String(site.limits.cpuLimit) } : {}),
+    ...(site.limits ? { memoryLimit: String(site.limits.memoryLimit), cpuLimit: nanoCpu(site.limits.cpuLimit) } : {}),
   });
   let appId = made.body?.applicationId;
   if (!appId) appId = await appByName(site.name);
@@ -508,7 +512,7 @@ async function provisionServer(site) {
     const capped = await call('/application.update', {
       applicationId: appId,
       memoryLimit: String(site.limits.memoryLimit),
-      cpuLimit: String(site.limits.cpuLimit),
+      cpuLimit: nanoCpu(site.limits.cpuLimit),
     });
     note(`limits:${site.limits.memoryLimit / MB}MB/${site.limits.cpuLimit}cpu:${capped.status}`);
   }
