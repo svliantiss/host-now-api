@@ -52,7 +52,7 @@ const NO_QUOTA = new Set(String(process.env.HOSTERD_NO_QUOTA ?? '')
   .split(',').map((x) => x.trim()).filter(Boolean));
 
 // ---- store ---------------------------------------------------------------
-function blank() { return { version: 1, tenants: [], keys: [], sites: [], audit: [], github: [], githubApp: null, stateSecret: null, accounts: [] }; }
+function blank() { return { version: 1, tenants: [], keys: [], sites: [], audit: [], github: [], githubApp: null, stateSecret: null, accounts: [], pendingInstalls: [] }; }
 if (!process.env.DATABASE_URL) { console.error('FATAL: DATABASE_URL is required'); process.exit(1); }
 const pool = new pg.Pool({
   connectionString: process.env.DATABASE_URL,
@@ -1287,6 +1287,19 @@ full instructions.</p>
       persist();
     }
 
+    // An installation that arrived before this login is parked on the identity. Claim it now, so
+    // "install the App, then log in" works in either order.
+    const parked = (store.pendingInstalls ?? []).filter((p) => p.githubId === String(me.id));
+    if (parked.length) {
+      for (const p of parked) {
+        store.github = (store.github ?? []).filter((g) => g.tenant !== account.tenant);
+        store.github.push({ tenant: account.tenant, installationId: p.installationId, connectedAt: now() });
+      }
+      store.pendingInstalls = (store.pendingInstalls ?? []).filter((p) => p.githubId !== String(me.id));
+      persist();
+      audit(account.accountId, 'github.install.claimed', String(parked.length), 'ok', { tenant: account.tenant });
+    }
+
     const { secret, rec } = mintKey({
       label: `gh-${account.login}`, tenant: account.tenant, kind: 'registered',
       scopes: ['sites:read', 'sites:write', 'sites:delete', 'static:write', 'db:read', 'db:write'],
@@ -1515,9 +1528,17 @@ if (method === 'GET' && path === '/github/setup') {
   if (code) {
     // Operator finished registering the App. Exchange the one-hour code for the real credentials.
     // The browser cannot send an admin header, so the signed '*app*' state is the authorisation.
-    if (!isAdmin && fromState !== '*app*')
-      return fail(res, 401, 'admin_required', 'only the operator may register the App',
-        'open /github/app/new?admin=<HOSTERD_ADMIN_KEY> and click the button there');
+    if (!isAdmin && fromState !== '*app*') {
+      // A customer who installed the App from GitHub's own page lands here with a user OAuth code.
+      // The code is not exchangeable (no client secret), but it is no longer needed: the
+      // `installation` webhook binds the installation. Show a page, never a JSON 401 in a browser.
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      return res.end(ghPage('App installed', `<h1>App installed</h1>
+<p>This link belongs to the operator and registers the App itself. Nothing is missing on your side:
+GitHub sends the installation to us by webhook, and it is bound to your account automatically.</p>
+<p>Confirm with <code>host-now github</code>. If it says no installation, sign in first with
+<code>host-now login</code> and then run it again.</p>`));
+    }
     const conv = await fetch(`https://api.github.com/app-manifests/${code}/conversions`, {
       method: 'POST',
       headers: { accept: 'application/vnd.github+json', 'user-agent': 'host-now' },
@@ -1593,6 +1614,37 @@ if (method === 'POST' && path === '/github/hook') {
       audit(hit.tenant, 'github.push', `${repo}@${branch}`, 'ok', { site: hit.name });
     }
   }
+  // An installation is the grant. GitHub fires this webhook whether the customer came through our
+  // /github/connect redirect or installed straight from github.com/apps/<slug>, and whether or not the
+  // App asks for user authorization during installation. Binding here is what stops the install path
+  // from depending on a setting we cannot read and on a code exchange we cannot complete: the App
+  // manifest handed us a client id but no client secret, so a user OAuth code is not exchangeable.
+  if (body?.installation && !body?.ref && action) {
+    const senderId = body?.sender?.id ? String(body.sender.id) : null;
+    const installationId = String(inst);
+    if (action === 'created' || action === 'new_permissions_accepted') {
+      const account = senderId ? store.accounts.find((a) => a.githubId === senderId) : null;
+      if (account) {
+        store.github = (store.github ?? []).filter((g) => g.tenant !== account.tenant);
+        store.github.push({ tenant: account.tenant, installationId, connectedAt: now() });
+        persist();
+        audit(account.accountId, 'github.install.webhook', installationId, 'ok', { tenant: account.tenant, senderId });
+      } else if (senderId) {
+        // Installed before signing in. Park it on the immutable identity; the login claims it.
+        store.pendingInstalls = (store.pendingInstalls ?? []).filter((p) => p.githubId !== senderId);
+        store.pendingInstalls.push({ githubId: senderId, installationId, seenAt: now() });
+        persist();
+        audit('github', 'github.install.pending', installationId, 'ok', { senderId });
+      }
+    } else if (action === 'deleted' || action === 'suspend') {
+      const had = (store.github ?? []).some((g) => g.installationId === installationId);
+      store.github = (store.github ?? []).filter((g) => g.installationId !== installationId);
+      store.pendingInstalls = (store.pendingInstalls ?? []).filter((p) => p.installationId !== installationId);
+      persist();
+      audit('github', 'github.install.removed', installationId, 'ok', { wasBound: had });
+    }
+  }
+
   audit('github', 'github.hook', repo ?? 'unknown', 'ok', { installation: inst, action });
   return json(res, 200, { ok: true });
 }
