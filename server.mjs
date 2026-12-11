@@ -1992,8 +1992,20 @@ const RESERVED = new Set([
         return fail(res, 400, 'bad_request', `${k} must not contain a newline`, 'base64 it if the value really spans lines');
     }
     const merged = { ...(site.env ?? {}) };
-    for (const [k, v] of Object.entries(set)) merged[k] = String(v);
-    for (const k of unset) delete merged[k];
+    // A rebuild costs minutes and restarts the container, so a request that changes nothing must not
+    // start one. Two of these in a row were enough to notice: the second was an `--unset` of a name
+    // that was not there, and it rebuilt the site anyway.
+    let changed = false;
+    for (const [k, v] of Object.entries(set)) {
+      if (merged[k] !== String(v)) changed = true;
+      merged[k] = String(v);
+    }
+    for (const k of unset) if (k in merged) { delete merged[k]; changed = true; }
+    if (!changed)
+      return json(res, 200, {
+        site: site.name, changed: false, env: Object.keys(site.env ?? {}),
+        note: 'nothing to change, so nothing was rebuilt',
+      });
     // The database URL is not the tenant's to set: the correct value is on this record, and a wrong one
     // locks the app out of its own database with no route to put it back.
     if (site.dbInfo?.internalUrl) merged.DATABASE_URL = site.dbInfo.internalUrl;
