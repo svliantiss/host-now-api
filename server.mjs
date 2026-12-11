@@ -1476,6 +1476,7 @@ if (method === 'GET' && path === '/github/selfcheck') {
     permissions: info.permissions ?? null,
     installations: Array.isArray(inst) ? inst.map((i) => ({ id: i.id, account: i.account?.login, repos: i.repository_selection })) : [],
     storedTenants: (store.github ?? []).map((g) => ({ tenant: g.tenant, installationId: g.installationId })),
+    pendingInstalls: (store.pendingInstalls ?? []).map((p) => ({ githubId: p.githubId, installationId: p.installationId })),
   });
 }
 
