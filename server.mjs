@@ -824,11 +824,18 @@ async function refreshCloneAuth(site) {
   const fresh = await mintInstallationToken(gh.installationId, ghApp.pem, ghApp.appId);
   if (!fresh) return { ok: false, reason: 'GitHub refused an installation token' };
   const url = `https://x-access-token:${fresh}@github.com/${site.repo}.git`;
-  const r = await call('/application.saveGitProvider', {
-    applicationId: site.appId, customGitUrl: url, customGitBranch: site.branch ?? 'main',
-    customGitBuildPath: '/', watchPaths: [],
-  });
-  if (r.status !== 200) return { ok: false, reason: `saveGitProvider ${r.status}` };
+  // call() is a local of provisionServer, not of this scope, so talk to the API directly here
+  const base = process.env.HOSTERD_DOKPLOY_API ?? 'https://dp.abslm.nl/api';
+  const r = await fetch(base + '/application.saveGitProvider', {
+    method: 'POST',
+    headers: { 'x-api-key': process.env.HOSTERD_DOKPLOY_TOKEN, 'content-type': 'application/json' },
+    body: JSON.stringify({
+      applicationId: site.appId, customGitUrl: url, customGitBranch: site.branch ?? 'main',
+      customGitBuildPath: '/', watchPaths: [],
+    }),
+    signal: AbortSignal.timeout(30_000),
+  }).catch(() => null);
+  if (!r?.ok) return { ok: false, reason: `saveGitProvider ${r?.status ?? 'unreachable'}` };
   return { ok: true, refreshed: true };
 }
 
