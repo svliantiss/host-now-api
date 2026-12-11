@@ -800,13 +800,24 @@ setInterval(sweep, 60_000).unref?.();
 const POLL_MS = Number(process.env.HOSTERD_POLL_MS ?? 60_000);
 const GH_TOKEN = process.env.HOSTERD_GH_TOKEN ?? null;   // raises 60/hr to 5000/hr; optional
 
-async function headSha(repo, branch) {
+async function headSha(repo, branch, tenant = null) {
+  // A private repo answers 404 to an anonymous read, so the poller never saw a commit and never
+  // recorded one: every private site showed "commit: null" for ever. Mint an installation token.
+  let authorization = GH_TOKEN ? `Bearer ${GH_TOKEN}` : null;
+  if (!authorization && tenant) {
+    const gh = (store.github ?? []).find((g) => g.tenant === tenant && g.installationId);
+    const app = operatorApp();
+    if (gh && app?.pem) {
+      const t = await mintInstallationToken(gh.installationId, app.pem, app.appId);
+      if (t) authorization = `Bearer ${t}`;
+    }
+  }
   try {
     const res = await fetch(`https://api.github.com/repos/${repo}/commits/${encodeURIComponent(branch)}`, {
       headers: {
         accept: 'application/vnd.github+json',
         'user-agent': 'host-now',
-        ...(GH_TOKEN ? { authorization: `Bearer ${GH_TOKEN}` } : {}),
+        ...(authorization ? { authorization } : {}),
       },
       signal: AbortSignal.timeout(10_000),
     });
@@ -902,11 +913,40 @@ async function renewDbCerts() {
   }
 }
 
+// The platform finishes a build after the API has already answered 202, and nothing used to promote
+// the record afterwards: a serving site sat at "deploying" until its next deploy. Ask the platform.
+async function deploymentState(appId) {
+  const token = process.env.HOSTERD_DOKPLOY_TOKEN;
+  if (!token || !appId) return null;
+  const base = process.env.HOSTERD_DOKPLOY_API ?? 'https://dp.abslm.nl/api';
+  try {
+    const res = await fetch(`${base}/deployment.all?applicationId=${encodeURIComponent(appId)}`, {
+      headers: { 'x-api-key': token },
+      signal: AbortSignal.timeout(20_000),
+    });
+    if (!res.ok) return null;
+    const list = await res.json();
+    return Array.isArray(list) && list[0] ? list[0].status : null;
+  } catch { return null; }
+}
+
 async function pollOnce() {
   if (polling) return;          // a slow poll must not stack up
   polling = true;
   try {
     await renewDbCerts();
+    for (const site of store.sites.filter((s) => s.kind === 'server' && s.appId && s.state === 'deploying')) {
+      const status = await deploymentState(site.appId);
+      if (status === 'done') {
+        site.state = 'live'; site.deployedAt = now(); delete site.failReason;
+        persist();
+        audit(site.tenant, 'site.live', site.name, 'ok', { appId: site.appId });
+      } else if (status === 'error') {
+        site.state = 'error'; site.failReason = 'the build or start failed; host-now deploy <name> retries';
+        persist();
+        audit(site.tenant, 'site.error', site.name, 'error', { appId: site.appId });
+      }
+    }
     const watched = store.sites.filter((s) => s.kind === 'server' && s.repo && s.appId && s.state !== 'stopped');
     // A private repo's push arrives as a signed webhook rather than a pollable public head, so
     // honour that flag first. It costs nothing for public repos, which never set it.
@@ -920,7 +960,7 @@ async function pollOnce() {
     }
     for (const site of watched) {
       const branch = site.branch ?? 'main';
-      const sha = await headSha(site.repo, branch);
+      const sha = await headSha(site.repo, branch, site.tenant);
       if (!sha) continue;
       if (!site.commit) { site.commit = sha; continue; }   // first sighting is the baseline
       if (sha === site.commit) continue;
@@ -1600,7 +1640,7 @@ const RESERVED = new Set([
       if (made.db) site.dbInfo = made.db;
       // The sha we are building from. Without it the first poll would mistake already-current
       // code for a new push and redeploy a site that was up to date.
-      site.commit = await headSha(site.repo, site.branch ?? 'main').catch(() => null);
+      site.commit = await headSha(site.repo, site.branch ?? 'main', site.tenant).catch(() => null);
       site.state = 'deploying';
       persist();
       audit(key.id, 'site.provisioned', name, 'ok', { appId: made.appId, db: Boolean(made.db), steps: made.steps });
