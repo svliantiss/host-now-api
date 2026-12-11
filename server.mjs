@@ -1392,9 +1392,12 @@ full instructions.</p>
     }
     let account = store.accounts.find((a) => a.githubId === githubId);
     // Re-pointing an account that already owns sites would orphan those sites with no owner and no
-    // way to see them. Make that an explicit decision instead of a silent side effect.
-    if (account && account.tenant !== tenant && store.sites.some((s) => s.tenant === account.tenant))
-      return fail(res, 409, 'tenant_has_sites', `account ${account.accountId} already owns sites under ${account.tenant}`, 'move or delete those sites first');
+    // way to see them. Make that an explicit decision instead of a silent side effect. `force` is the
+    // operator's way through, and it is audited, because there is no route that moves sites between
+    // tenants; without an override a mistaken link is irreversible short of editing the store.
+    const forced = body.force === true;
+    if (account && account.tenant !== tenant && !forced && store.sites.some((s) => s.tenant === account.tenant))
+      return fail(res, 409, 'tenant_has_sites', `account ${account.accountId} already owns sites under ${account.tenant}`, 'send {"force":true} if orphaning them is genuinely intended');
     const created = !account;
     if (account) {
       account.tenant = tenant;
@@ -1409,7 +1412,7 @@ full instructions.</p>
       store.accounts.push(account);
     }
     persist();
-    audit(account.accountId, created ? 'account.link.create' : 'account.link.update', login ?? githubId, 'ok', { tenant });
+    audit(account.accountId, created ? 'account.link.create' : 'account.link.update', login ?? githubId, 'ok', { tenant, forced });
     return json(res, 200, { accountId: account.accountId, tenant: account.tenant, githubId: account.githubId, login: account.login, created });
   }
 
