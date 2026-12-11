@@ -1963,6 +1963,73 @@ const RESERVED = new Set([
     return json(res, 200, { site: site.name, host: domain.host, url: `https://${domain.host}`, created: Boolean(domain.created), certificate: 'letsencrypt' });
   }
 
+  // Change one environment variable on a running container.
+  // Until this existed the only way to add a secret to an existing site was `down` and `web` again, and
+  // `down` deletes the database with the site. So the customer chose between a wrong configuration and
+  // losing data, and a customer who is deploying their own product will always choose to recreate. That
+  // costs them their data, their hostnames and a three minute rebuild for one variable.
+  const envRoute = path.match(/^\/sites\/([a-z0-9-]+)\/env$/);
+  if (method === 'POST' && envRoute) {
+    if (!can(key, 'sites:write') && !can(key, 'keys:admin'))
+      return fail(res, 403, 'scope', 'this key cannot change the environment', 'this key needs sites:write');
+    const site = store.sites.find((s) => s.name === envRoute[1] && (can(key, 'keys:admin') || s.tenant === key.tenant));
+    if (!site) return fail(res, 404, 'no_site', 'unknown site', 'host-now status');
+    if (site.kind !== 'server' || !site.appId)
+      return fail(res, 409, 'no_app', 'environment variables belong to a container site', 'static sites have no environment');
+    const body = await read(req);
+    const set = body.env ?? body.set ?? {};
+    const unset = Array.isArray(body.unset) ? body.unset.map(String) : [];
+    if (!set || typeof set !== 'object' || Array.isArray(set))
+      return fail(res, 400, 'bad_request', 'env must be an object of KEY:VALUE', '{"env":{"DEBUG":"1"}}');
+    for (const [k, v] of Object.entries(set)) {
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k))
+        return fail(res, 400, 'bad_request', `${k} is not a valid variable name`, 'letters, digits and underscore, not starting with a digit');
+      if (v === null || typeof v === 'object')
+        return fail(res, 400, 'bad_request', `${k} must be a string`);
+      // Dokploy stores this block verbatim, one KEY=VALUE per line. A newline inside a value becomes
+      // another variable, and saveEnvironment still answers 200 having stored something nobody wrote.
+      if (String(v).includes('\n') || String(v).includes('\r'))
+        return fail(res, 400, 'bad_request', `${k} must not contain a newline`, 'base64 it if the value really spans lines');
+    }
+    const merged = { ...(site.env ?? {}) };
+    for (const [k, v] of Object.entries(set)) merged[k] = String(v);
+    for (const k of unset) delete merged[k];
+    // The database URL is not the tenant's to set: the correct value is on this record, and a wrong one
+    // locks the app out of its own database with no route to put it back.
+    if (site.dbInfo?.internalUrl) merged.DATABASE_URL = site.dbInfo.internalUrl;
+    const token = process.env.HOSTERD_DOKPLOY_TOKEN;
+    const base = process.env.HOSTERD_DOKPLOY_API ?? 'https://dp.abslm.nl/api';
+    const send = async (p, b) => {
+      const r = await fetch(base + p, {
+        method: 'POST',
+        headers: { 'x-api-key': token, 'content-type': 'application/json' },
+        body: JSON.stringify(b), signal: AbortSignal.timeout(60_000),
+      });
+      return { status: r.status, ok: r.ok };
+    };
+    const saved = await send('/application.saveEnvironment', {
+      applicationId: site.appId,
+      env: Object.entries(merged).map(([k, v]) => `${k}=${v}`).join('\n'),
+      buildArgs: '', buildSecrets: '', createEnvFile: true,
+    }).catch((err) => ({ status: 0, ok: false, reason: err?.message }));
+    if (!saved.ok)
+      return fail(res, 502, 'env_failed', `saveEnvironment answered ${saved.status}`, 'nothing was changed, try again');
+    site.env = merged;
+    const dep = await send('/application.deploy', { applicationId: site.appId })
+      .catch((err) => ({ status: 0, ok: false, reason: err?.message }));
+    // The poll loop moves this back to 'live' when the new container is up, so status tells the truth
+    // instead of claiming the old process is running the new environment.
+    if (dep.ok) site.state = 'deploying';
+    persist();
+    audit(key.id, 'site.env', site.name, 'ok', { set: Object.keys(set), unset, deployed: dep.ok });
+    return json(res, 200, {
+      site: site.name, set: Object.keys(set), unset, env: Object.keys(merged), deployed: dep.ok,
+      note: dep.ok
+        ? 'rebuilding with the new environment; the database and every hostname are untouched'
+        : 'saved, but the redeploy was refused; run host-now deploy ' + site.name,
+    });
+  }
+
 
   const files = path.match(/^\/sites\/([a-z0-9-]+)\/files$/);
   if (method === 'POST' && files) {
