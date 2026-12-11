@@ -803,8 +803,11 @@ const GH_TOKEN = process.env.HOSTERD_GH_TOKEN ?? null;   // raises 60/hr to 5000
 async function headSha(repo, branch, tenant = null) {
   // A private repo answers 404 to an anonymous read, so the poller never saw a commit and never
   // recorded one: every private site showed "commit: null" for ever. Mint an installation token.
-  let authorization = GH_TOKEN ? `Bearer ${GH_TOKEN}` : null;
-  if (!authorization && tenant) {
+  // The App installation is the credential that can actually see a tenant's private repo. A global
+  // HOSTERD_GH_TOKEN exists only to raise the rate limit on public reads, and it has no access to
+  // a customer's private repo, so it must NOT take precedence: doing so kept commit null for ever.
+  let authorization = null;
+  if (tenant) {
     const gh = (store.github ?? []).find((g) => g.tenant === tenant && g.installationId);
     const app = operatorApp();
     if (gh && app?.pem) {
@@ -812,6 +815,7 @@ async function headSha(repo, branch, tenant = null) {
       if (t) authorization = `Bearer ${t}`;
     }
   }
+  if (!authorization && GH_TOKEN) authorization = `Bearer ${GH_TOKEN}`;
   try {
     const res = await fetch(`https://api.github.com/repos/${repo}/commits/${encodeURIComponent(branch)}`, {
       headers: {
