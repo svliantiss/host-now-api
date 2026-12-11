@@ -728,9 +728,12 @@ function storeFiles(name, files) {
 
 
 // ---- live: make a hostname exist on the origin (the one Dokploy call we need) ----
-async function ensureDomain(name) {
+// Attaching a hostname is one Dokploy call either way. What changes between a static site and a server
+// site is which application owns it and which port the traffic goes to: the shared static origin listens
+// on 3000, a tenant's container listens on its own port. Sending a container's hostname to 3000 gives a
+// 502 while the default hostname keeps working, which reads like a broken feature rather than a typo.
+async function attachDomain(appId, host, port) {
   const token = process.env.HOSTERD_DOKPLOY_TOKEN;
-  const appId = process.env.HOSTERD_STATIC_APP_ID;
   if (!token || !appId) return { ok: false, reason: 'no dokploy credentials configured' };
   const base = process.env.HOSTERD_DOKPLOY_API ?? 'https://dp.abslm.nl/api';
   const callApi = async (path, body) => {
@@ -738,17 +741,15 @@ async function ensureDomain(name) {
       method: body ? 'POST' : 'GET',
       headers: { 'x-api-key': token, 'content-type': 'application/json' },
       body: body ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(30_000),
     });
     return res.json().catch(() => ({}));
   };
-  // The caller may pass a bare site name (meaning its default <name>.host.abslm.nl)
-  // or a full custom hostname the tenant controls. Both end up as an attached domain.
-  const host = name.includes('.') ? name : `${name}.host.abslm.nl`;
   try {
     const existing = await callApi(`/domain.byApplicationId?applicationId=${appId}`);
     if (Array.isArray(existing) && existing.some((d) => d.host === host)) return { ok: true, host, created: false };
     const made = await callApi('/domain.create', {
-      applicationId: appId, host, port: 3000, https: true,
+      applicationId: appId, host, port: port ?? 3000, https: true,
       certificateType: 'letsencrypt', domainType: 'application', path: '/',
     });
     if (made.domainId) return { ok: true, host, created: true, domainId: made.domainId };
@@ -756,6 +757,13 @@ async function ensureDomain(name) {
   } catch (err) {
     return { ok: false, reason: String(err.message ?? err).slice(0, 120) };
   }
+}
+
+async function ensureDomain(name) {
+  // The caller may pass a bare site name (meaning its default <name>.host.abslm.nl)
+  // or a full custom hostname the tenant controls. Both end up as an attached domain.
+  const host = name.includes('.') ? name : `${name}.host.abslm.nl`;
+  return attachDomain(process.env.HOSTERD_STATIC_APP_ID, host, 3000);
 }
 
 // ---- routes --------------------------------------------------------------
@@ -1922,7 +1930,6 @@ const RESERVED = new Set([
     const site = store.sites.find((s) => s.name === domainRoute[1] && (can(key, 'keys:admin') || s.tenant === key.tenant));
     if (!site) return fail(res, 404, 'no_site', 'unknown site', 'create it first with POST /sites');
     if (expired(site)) return fail(res, 410, 'expired', 'this site has expired', 'publish it again to renew');
-    if (site.kind !== 'static') return fail(res, 400, 'not_static', 'this site is not a static site');
     // A tenant may attach their default <name>.host.abslm.nl, or a hostname on a domain they
     // control (they point a CNAME or A record at us). A custom name must be recorded so the
     // origin can resolve it back to this site, and it must belong to the site the key already
@@ -1936,7 +1943,17 @@ const RESERVED = new Set([
       const taken = store.sites.find((s) => s.host === wanted && s.name !== site.name);
       if (taken) return fail(res, 409, 'host_taken', 'another site already claims this hostname');
     }
-    const domain = await ensureDomain(wanted || site.name);
+    // Static sites live behind the shared origin. A server site's hostname belongs to its own
+    // application and its own port, so it is the same call to a different place. This used to be a
+    // static-only route, which made a container site unable to have any hostname but the derived one.
+    let domain;
+    if (site.kind === 'server') {
+      if (!site.appId)
+        return fail(res, 409, 'no_app', 'this site has no application yet', 'deploy it first: host-now deploy <name>');
+      domain = await attachDomain(site.appId, wanted || `${site.name}.host.abslm.nl`, site.port ?? 3000);
+    } else {
+      domain = await ensureDomain(wanted || site.name);
+    }
     if (wanted) site.host = wanted;
     site.domain = domain;
     if (domain.ok) site.state = 'live';
