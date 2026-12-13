@@ -25,13 +25,24 @@ const ADMIN = process.env.HOSTERD_ADMIN_KEY ?? '';
 // useful for debugging ("is SECRET_TOKEN set?"); the values are not ours to echo back.
 // One serializer for anything that goes out in a listing. An env block and a database password are
 // secrets: a listing ends up in terminals and screenshots, so it shows only that they are set.
+// A password does not only travel in its own field. dbInfo.password was masked while the identical secret
+// sat in clear inside internalUrl and externalUrl, so a plain site read handed out a working connection
+// string. Masking a secret in one field and not in its copies is the same as not masking it.
+const maskUrlPassword = (url) =>
+  typeof url === 'string' ? url.replace(/(\/\/[^:/@]+:)[^@]*@/, '$1<set>@') : url;
 const redact = (site) => {
   if (!site) return site;
   const out = { ...site };
   if (out.env) out.env = Object.fromEntries(Object.keys(out.env).map((k) => [k, '<set>']));
   if (out.dbInfo) {
-    const { password, ...rest } = out.dbInfo;
-    out.dbInfo = { ...rest, password: '<set>' };
+    const { password, internalUrl, externalUrl, url, ...rest } = out.dbInfo;
+    out.dbInfo = {
+      ...rest,
+      password: '<set>',
+      ...(internalUrl !== undefined ? { internalUrl: maskUrlPassword(internalUrl) } : {}),
+      ...(externalUrl !== undefined ? { externalUrl: maskUrlPassword(externalUrl) } : {}),
+      ...(url !== undefined ? { url: maskUrlPassword(url) } : {}),
+    };
   }
   return out;
 };
