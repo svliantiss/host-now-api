@@ -2170,6 +2170,68 @@ const RESERVED = new Set([
   }
 
 
+  // After a database password is rotated in Dokploy the record still holds the old one, and the next
+  // rebuild hands the app a credential the database no longer accepts. This re-reads the truth from
+  // Dokploy and replaces the password everywhere it is stored: the field and the copies inside the urls.
+  const dbSync = path.match(/^\/sites\/([a-z0-9-]+)\/db-sync$/);
+  if (method === 'POST' && dbSync) {
+    if (!isAdmin) return fail(res, 401, 'admin_required', 'operator only');
+    const site = store.sites.find((s) => s.name === dbSync[1]);
+    if (!site) return fail(res, 404, 'no_site', 'unknown site');
+    if (!site.postgresId || !site.appId)
+      return fail(res, 409, 'no_db', 'this record has no database and no app to hand it to');
+    const token = process.env.HOSTERD_DOKPLOY_TOKEN;
+    const base = process.env.HOSTERD_DOKPLOY_API ?? 'https://dp.abslm.nl/api';
+    const send = async (p2, b) => {
+      const r = await fetch(base + p2, {
+        method: b ? 'POST' : 'GET',
+        headers: b ? { 'x-api-key': token, 'content-type': 'application/json' } : { 'x-api-key': token },
+        ...(b ? { body: JSON.stringify(b) } : {}),
+        signal: AbortSignal.timeout(30_000),
+      });
+      const body = await r.json().catch(() => null);
+      return { status: r.status, ok: r.ok, body };
+    };
+    const got = await send(`/postgres.one?postgresId=${encodeURIComponent(site.postgresId)}`);
+    if (!got.ok || !got.body?.databasePassword)
+      return fail(res, 502, 'dokploy', `postgres.one answered ${got.status} without a password`);
+    const password = String(got.body.databasePassword);
+    const old = site.dbInfo?.password;
+    const swap = (u) => (typeof u === 'string' && old ? u.split(old).join(password) : u);
+    site.dbInfo = {
+      ...(site.dbInfo ?? {}),
+      password,
+      ...(got.body.databaseUser ? { user: got.body.databaseUser } : {}),
+      ...(got.body.databaseName ? { database: got.body.databaseName } : {}),
+      ...(site.dbInfo?.internalUrl ? { internalUrl: swap(site.dbInfo.internalUrl) } : {}),
+      ...(site.dbInfo?.externalUrl ? { externalUrl: swap(site.dbInfo.externalUrl) } : {}),
+      ...(site.dbInfo?.url ? { url: swap(site.dbInfo.url) } : {}),
+    };
+    const merged = { ...(site.env ?? {}) };
+    if (site.dbInfo.internalUrl) merged.DATABASE_URL = site.dbInfo.internalUrl;
+    persist();
+    if (old === password) {
+      audit('*app*', 'site.dbpassword', site.name, 'ok', { changed: false });
+      return json(res, 200, { site: site.name, changed: false, note: 'the record already holds this password' });
+    }
+    const saved = await send('/application.saveEnvironment', {
+      applicationId: site.appId,
+      env: Object.entries(merged).map(([k, v]) => `${k}=${v}`).join('\n'),
+      buildArgs: '', buildSecrets: '', createEnvFile: true,
+    });
+    if (!saved.ok) return fail(res, 502, 'env_failed', `saveEnvironment answered ${saved.status}`, 'the record was updated, the app was not');
+    site.env = merged;
+    const dep = await send('/application.deploy', { applicationId: site.appId });
+    if (dep.ok) site.state = 'deploying';
+    persist();
+    audit('*app*', 'site.dbpassword', site.name, 'ok', { changed: true, deployed: dep.ok });
+    return json(res, 200, {
+      site: site.name, changed: true, deployed: dep.ok,
+      internalUrl: maskUrlPassword(site.dbInfo.internalUrl),
+      note: dep.ok ? 'rebuilding with the new credential' : 'stored, but the redeploy was refused; run host-now deploy ' + site.name,
+    });
+  }
+
   // Moving a site between tenants. This exists because the two got crossed: a machine whose default key
   // belonged to the customer deployed the operator's own product into the customer's workspace, where they
   // could list it, status it and delete it. The container, database and hostnames are Dokploy objects and
