@@ -2114,6 +2114,29 @@ const RESERVED = new Set([
   }
 
 
+  // Moving a site between tenants. This exists because the two got crossed: a machine whose default key
+  // belonged to the customer deployed the operator's own product into the customer's workspace, where they
+  // could list it, status it and delete it. The container, database and hostnames are Dokploy objects and
+  // do not move at all; only the record's owner changes, so nothing is rebuilt and no data is touched.
+  const transferRoute = path.match(/^\/sites\/([a-z0-9-]+)\/transfer$/);
+  if (method === 'POST' && transferRoute) {
+    if (!isAdmin) return fail(res, 401, 'admin_required', 'operator only');
+    const body = await read(req);
+    const site = store.sites.find((s) => s.name === transferRoute[1]);
+    if (!site) return fail(res, 404, 'no_site', 'unknown site', 'host-now status');
+    const to = String(body.to ?? '').trim();
+    if (!to) return fail(res, 400, 'bad_request', 'to is required', '{"to":"gh-svliantiss"}');
+    if (to === site.tenant) return json(res, 200, { site: site.name, tenant: to, moved: false });
+    const cap = NO_QUOTA.has(to) ? Infinity : 3;
+    const used = store.sites.filter((s) => s.tenant === to).length;
+    if (used >= cap) return fail(res, 429, 'quota', `${to} already holds ${used} sites`, 'host-now down one first');
+    const from = site.tenant;
+    site.tenant = to;
+    persist();
+    audit('*app*', 'site.transfer', site.name, 'ok', { from, to });
+    return json(res, 200, { site: site.name, tenant: to, moved: true, from });
+  }
+
   const files = path.match(/^\/sites\/([a-z0-9-]+)\/files$/);
   if (method === 'POST' && files) {
     if (!can(key, 'sites:write') && !key.scopes.includes('static:write'))
