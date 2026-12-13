@@ -847,14 +847,66 @@ async function headSha(repo, branch, tenant = null) {
 // Dokploy application. So a deploy tomorrow reuses a token minted today and dies with
 // "Invalid username or token" - which is exactly how linqyou-app failed on 2026-12-10 while its
 // build had succeeded the day before. Every deploy re-points the URL with a fresh token first.
+// Signing a JWT as the App is needed by any /app/* call, and two places already did it inline.
+function appJwt(appId, pem, ttl = 540) {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const head = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT' })).toString('base64url');
+  const body = Buffer.from(JSON.stringify({ iat: nowSec - 60, exp: nowSec + ttl, iss: Number(appId) })).toString('base64url');
+  return `${head}.${body}.${createSign('RSA-SHA256').update(`${head}.${body}`).sign(pem, 'base64url')}`;
+}
+
+// Which installation owns this repository owner? The tenant's stored binding is not authoritative, and
+// it was wrong for kappetein: bound to the installation on the operator's own account while the repo
+// lives under Linqyou-com, so every token minted for it was refused and every deploy died in a second.
+async function installationForOwner(ghApp, owner) {
+  try {
+    const r = await fetch('https://api.github.com/app/installations?per_page=100', {
+      headers: {
+        authorization: `Bearer ${appJwt(ghApp.appId, ghApp.pem, 300)}`,
+        accept: 'application/vnd.github+json', 'user-agent': 'host-now',
+      },
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!r.ok) return null;
+    const list = await r.json();
+    const hit = (Array.isArray(list) ? list : []).find(
+      (i) => String(i?.account?.login ?? '').toLowerCase() === String(owner).toLowerCase());
+    return hit?.id ?? null;
+  } catch { return null; }
+}
+
 async function refreshCloneAuth(site) {
   if (!site?.repo || !site.appId) return { ok: true, skipped: 'no repo' };
-  const gh = (store.github ?? []).find((g) => g.tenant === site.tenant && g.installationId);
-  if (!gh) return { ok: true, skipped: 'public repo' };
   const ghApp = operatorApp();
   if (!ghApp?.pem) return { ok: false, reason: 'no App private key on this instance' };
-  const fresh = await mintInstallationToken(gh.installationId, ghApp.pem, ghApp.appId);
+  const owner = String(site.repo).split('/')[0];
+  const bound = (store.github ?? []).find((g) => g.tenant === site.tenant && g.installationId);
+  // The installation must be the one that owns the repository, not the one the tenant happened to be
+  // bound to. GitHub is the only authority on that; when it disagrees with the binding, believe GitHub
+  // and repair the binding so the next deploy starts from the truth.
+  const ownerInstall = await installationForOwner(ghApp, owner);
+  const installationId = ownerInstall ?? bound?.installationId;
+  if (!installationId) return { ok: false, reason: `no GitHub installation covers ${site.repo}` };
+  if (ownerInstall && bound && bound.installationId !== ownerInstall) {
+    bound.installationId = ownerInstall;
+    bound.repairedAt = now();
+    persist();
+  }
+  if (ownerInstall && !bound) {
+    store.github.push({ tenant: site.tenant, installationId: ownerInstall, account: owner, repairedAt: now() });
+    persist();
+  }
+  const fresh = await mintInstallationToken(installationId, ghApp.pem, ghApp.appId);
   if (!fresh) return { ok: false, reason: 'GitHub refused an installation token' };
+  // Check before writing it. A token without access writes a clone URL that fails one second later,
+  // and all Dokploy then reports is "the build or start failed", which sends everyone hunting for a
+  // broken Dockerfile that is perfectly fine.
+  const probe = await fetch(`https://api.github.com/repos/${site.repo}`, {
+    headers: { authorization: `Bearer ${fresh}`, accept: 'application/vnd.github+json', 'user-agent': 'host-now' },
+    signal: AbortSignal.timeout(10_000),
+  }).catch(() => null);
+  if (!probe?.ok)
+    return { ok: false, reason: `installation ${installationId} cannot read ${site.repo} (${probe?.status ?? 'unreachable'})` };
   const url = `https://x-access-token:${fresh}@github.com/${site.repo}.git`;
   // call() is a local of provisionServer, not of this scope, so talk to the API directly here
   const base = process.env.HOSTERD_DOKPLOY_API ?? 'https://dp.abslm.nl/api';
@@ -943,7 +995,7 @@ async function deploymentState(appId) {
     });
     if (!res.ok) return null;
     const list = await res.json();
-    return Array.isArray(list) && list[0] ? list[0].status : null;
+    return Array.isArray(list) && list[0] ? list[0] : null;
   } catch { return null; }
 }
 
@@ -953,15 +1005,24 @@ async function pollOnce() {
   try {
     await renewDbCerts();
     for (const site of store.sites.filter((s) => s.kind === 'server' && s.appId && s.state === 'deploying')) {
-      const status = await deploymentState(site.appId);
+      const dep = await deploymentState(site.appId);
+      const status = dep?.status ?? null;
       if (status === 'done') {
         site.state = 'live'; site.deployedAt = now(); delete site.failReason;
         persist();
         audit(site.tenant, 'site.live', site.name, 'ok', { appId: site.appId });
       } else if (status === 'error') {
-        site.state = 'error'; site.failReason = 'the build or start failed; host-now deploy <name> retries';
+        site.state = 'error';
+        // How long the deployment lived separates two failures that look identical from outside: a real
+        // build takes minutes, while a refused clone dies in about a second and compiles nothing.
+        const started = dep?.startedAt ? Date.parse(dep.startedAt) : 0;
+        const finished = dep?.finishedAt ? Date.parse(dep.finishedAt) : 0;
+        const seconds = started && finished ? Math.round((finished - started) / 100) / 10 : null;
+        site.failReason = seconds !== null && seconds < 5
+          ? `the repository could not be cloned (the deployment died after ${seconds}s, before any build ran); host-now deploy runs it again`
+          : 'the build or start failed; host-now deploy <name> retries';
         persist();
-        audit(site.tenant, 'site.error', site.name, 'error', { appId: site.appId });
+        audit(site.tenant, 'site.error', site.name, 'error', { appId: site.appId, seconds });
       }
     }
     const watched = store.sites.filter((s) => s.kind === 'server' && s.repo && s.appId && s.state !== 'stopped');
