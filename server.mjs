@@ -820,11 +820,16 @@ async function headSha(repo, branch, tenant = null) {
   // HOSTERD_GH_TOKEN exists only to raise the rate limit on public reads, and it has no access to
   // a customer's private repo, so it must NOT take precedence: doing so kept commit null for ever.
   let authorization = null;
-  if (tenant) {
-    const gh = (store.github ?? []).find((g) => g.tenant === tenant && g.installationId);
-    const app = operatorApp();
-    if (gh && app?.pem) {
-      const t = await mintInstallationToken(gh.installationId, app.pem, app.appId);
+  const app = operatorApp();
+  if (app?.pem) {
+    const owner = String(repo).split('/')[0];
+    const bound = tenant ? (store.github ?? []).find((g) => g.tenant === tenant && g.installationId) : null;
+    // The owner decides, exactly as in refreshCloneAuth: a token from another account's installation
+    // answers 404 on this repository, which made every private site look like it had no commits and
+    // kept push-to-deploy from ever firing.
+    const id = (await installationForOwner(app, owner)) ?? bound?.installationId ?? null;
+    if (id) {
+      const t = await mintInstallationToken(id, app.pem, app.appId);
       if (t) authorization = `Bearer ${t}`;
     }
   }
@@ -858,7 +863,11 @@ function appJwt(appId, pem, ttl = 540) {
 // Which installation owns this repository owner? The tenant's stored binding is not authoritative, and
 // it was wrong for kappetein: bound to the installation on the operator's own account while the repo
 // lives under Linqyou-com, so every token minted for it was refused and every deploy died in a second.
+const installCache = new Map();
 async function installationForOwner(ghApp, owner) {
+  // The poller asks this for every watched site every sixty seconds, so remember the answer for a while.
+  const cached = installCache.get(String(owner).toLowerCase());
+  if (cached && Date.now() - cached.at < 600_000) return cached.id;
   try {
     const r = await fetch('https://api.github.com/app/installations?per_page=100', {
       headers: {
@@ -871,6 +880,7 @@ async function installationForOwner(ghApp, owner) {
     const list = await r.json();
     const hit = (Array.isArray(list) ? list : []).find(
       (i) => String(i?.account?.login ?? '').toLowerCase() === String(owner).toLowerCase());
+    if (hit?.id) installCache.set(String(owner).toLowerCase(), { id: hit.id, at: Date.now() });
     return hit?.id ?? null;
   } catch { return null; }
 }
