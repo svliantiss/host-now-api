@@ -30,18 +30,24 @@ const ADMIN = process.env.HOSTERD_ADMIN_KEY ?? '';
 // string. Masking a secret in one field and not in its copies is the same as not masking it.
 const maskUrlPassword = (url) =>
   typeof url === 'string' ? url.replace(/(\/\/[^:/@]+:)[^@]*@/, '$1<set>@') : url;
-const redact = (site) => {
+// The owner of a database is allowed to see its URL: `host-now db <site>` exists so a customer can connect
+// their app to it. Anyone else reading the record gets the password masked inside the URL too, because a
+// secret that is masked in one field and copied in clear two fields down is not masked at all. This is
+// defence in depth only: the exposure it addresses was a site record sitting in the wrong tenant, which is
+// now impossible by construction.
+const redact = (site, viewer) => {
   if (!site) return site;
   const out = { ...site };
   if (out.env) out.env = Object.fromEntries(Object.keys(out.env).map((k) => [k, '<set>']));
   if (out.dbInfo) {
+    const own = viewer?.tenant === '*' || viewer?.tenant === site.tenant;
     const { password, internalUrl, externalUrl, url, ...rest } = out.dbInfo;
     out.dbInfo = {
       ...rest,
-      password: '<set>',
-      ...(internalUrl !== undefined ? { internalUrl: maskUrlPassword(internalUrl) } : {}),
-      ...(externalUrl !== undefined ? { externalUrl: maskUrlPassword(externalUrl) } : {}),
-      ...(url !== undefined ? { url: maskUrlPassword(url) } : {}),
+      password: own ? password ?? '<set>' : '<set>',
+      ...(internalUrl !== undefined ? { internalUrl: own ? internalUrl : maskUrlPassword(internalUrl) } : {}),
+      ...(externalUrl !== undefined ? { externalUrl: own ? externalUrl : maskUrlPassword(externalUrl) } : {}),
+      ...(url !== undefined ? { url: own ? url : maskUrlPassword(url) } : {}),
     };
   }
   return out;
@@ -1908,7 +1914,7 @@ const RESERVED = new Set([
     store.sites.push(site);
     persist();
     audit(key.id, 'site.create', name, 'ok', { kind: 'server', mode: 'background' });
-    json(res, 201, { site: redact(site), provisioning: true });
+    json(res, 201, { site: redact(site, key), provisioning: true });
 
     provisionServer(site).then(async (made) => {
       if (!made.ok) {
@@ -1967,7 +1973,7 @@ const RESERVED = new Set([
       if (r?.ok) { sites++; files += payload.length; }
     }
     audit(key.id, 'sites.republish', `${sites} sites`, 'ok', { files });
-    return json(res, 200, { sites: sites.map(redact), files });
+    return json(res, 200, { sites: sites.map((s) => redact(s, key)), files });
   }
 
   const banRoute = path.match(/^\/sites\/([a-z0-9-]+)\/ban$/);
@@ -1985,7 +1991,7 @@ const RESERVED = new Set([
   if (method === 'GET' && path === '/sites') {
     if (!can(key, 'sites:read')) return fail(res, 403, 'scope', 'this key cannot read sites');
     const own = key.tenant === '*' ? store.sites : store.sites.filter((s) => s.tenant === key.tenant);
-    return json(res, 200, own.map(redact));
+    return json(res, 200, own.map((s) => redact(s, key)));
   }
 
   const one = path.match(/^\/sites\/([a-z0-9-]+)$/);
@@ -1993,7 +1999,7 @@ const RESERVED = new Set([
     if (!can(key, 'sites:read')) return fail(res, 403, 'scope', 'this key cannot read sites');
     const site = store.sites.find((s) => s.name === one[1] && (can(key, 'keys:admin') || s.tenant === key.tenant));
     if (!site) return fail(res, 404, 'no_site', 'unknown site', 'host-now status');
-    return json(res, 200, redact(site));
+    return json(res, 200, redact(site, key));
   }
 
   const oneDb = path.match(/^\/sites\/([a-z0-9-]+)\/db$/);
@@ -2267,7 +2273,7 @@ const RESERVED = new Set([
     site.state = 'stopped';
     persist();
     audit(key.id, 'site.stop', site.name, 'ok');
-    return json(res, 200, redact(site));
+    return json(res, 200, redact(site, key));
   }
 
   // delete is a separate scope, deliberately not implied by write
