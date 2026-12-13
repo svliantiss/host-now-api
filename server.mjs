@@ -56,7 +56,11 @@ const redact = (site, viewer) => {
 const LIVE = process.env.HOSTERD_LIVE === '1' && Boolean(process.env.DOKPLOY_TOKEN);
 
 const SCOPES = new Set(['sites:read', 'sites:write', 'sites:delete', 'db:read', 'db:write', 'keys:admin', 'log:read', 'static:write']);
-const ANON_ON = process.env.HOSTERD_ANON === '1';
+// Private beta: the anonymous tier stays closed even if HOSTERD_ANON is set, and the refusal sends a
+// person to WhatsApp rather than to an environment variable. Set HOSTERD_PRIVATE_BETA=0 to reopen it.
+const PRIVATE_BETA = process.env.HOSTERD_PRIVATE_BETA !== '0';
+const INVITE_DOOR = process.env.HOSTERD_INVITE_URL ?? 'https://wa.absolum.nl';
+const ANON_ON = process.env.HOSTERD_ANON === '1' && !PRIVATE_BETA;
 const anonHits = new Map(); // ip -> [timestamps]
 const ghHits = new Map(); // ip -> [timestamps] for the sign-in front door
 // Sign-in eligibility. 0 means anyone with a GitHub account; raise it later to require accounts
@@ -1281,13 +1285,14 @@ dd{margin:.15rem 0 0;color:#333}
 <h2>What it costs</h2>
 <table>
 <tr><th>Key</th><th>Included containers</th><th>Uptime</th></tr>
-<tr><td>Anonymous</td><td>1</td><td>30 minutes</td></tr>
 <tr><td>Registered</td><td>1</td><td>7 days</td></tr>
 <tr><td>Subscribed, &euro;5 per month</td><td>1, always</td><td>always</td></tr>
 <tr><td>Subscribed, included</td><td>3 more</td><td>up to 30 days each</td></tr>
 <tr><td>Each additional container</td><td>&euro;5 per month</td><td>always</td></tr>
 </table>
-<p class="small">Billed monthly. Keys are issued by hand today, so this page does not take a card yet.</p>
+<p class="small">Billed monthly. We are in private beta, so there is no sign-up and this page takes
+no card: message us on <a href="https://wa.absolum.nl">WhatsApp</a> and we will issue a key with its
+limits.</p>
 <h2>Questions</h2>
 <dl>
 <dt>Do I need my own domain?</dt>
@@ -1495,7 +1500,8 @@ document.querySelectorAll('.copy').forEach(function (b) {
 
   // anonymous self-serve minting: no credentials, rate limited, static only
   if (method === 'POST' && path === '/anon') {
-    if (!ANON_ON) return fail(res, 403, 'anon_off', 'anonymous keys are disabled on this instance', 'set HOSTERD_ANON=1');
+    if (!ANON_ON) return fail(res, 403, 'invite_only',
+      'host-now is in private beta. Message us on WhatsApp and we will send you a key.', INVITE_DOOR);
     const ip = (req.headers['x-forwarded-for'] ?? req.socket.remoteAddress ?? 'unknown').toString().split(',')[0].trim();
     const t = Date.now(); const hits = (anonHits.get(ip) ?? []).filter((x) => t - x < 3600_000);
     if (hits.length >= 5) return fail(res, 429, 'rate_limited', 'five anonymous keys per hour per address', 'try later, or connect a GitHub identity');
