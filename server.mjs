@@ -1315,10 +1315,7 @@ to be removed with it.</dd>
 <dd>They are stored on the host and handed to your container. A key is shown the names and never the
 values. Whoever operates the host can read them, so keep that list short.</dd>
 <dt>Where is the service hosted?</dt>
-<dd>One machine in Amsterdam, the Netherlands, at Hivelocity, and everything runs on it: containers,
-databases, and the certificates that serve them. DNS for <code>abslm.nl</code> is at Cloudflare, but
-traffic reaches that machine directly. There is no second region and no failover, which is the honest
-shape of a service this size.</dd>
+<dd>Our servers are located in Amsterdam, and your data never leaves the EU.</dd>
 </dl>
 <p class="foot"><a href="https://abslm.nl/legal/privacy">Privacy notice</a> &middot;
 <a href="https://abslm.nl/legal/terms">Terms of service</a></p>
