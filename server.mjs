@@ -890,22 +890,22 @@ async function refreshCloneAuth(site) {
   const ghApp = operatorApp();
   if (!ghApp?.pem) return { ok: false, reason: 'no App private key on this instance' };
   const owner = String(site.repo).split('/')[0];
-  const bound = (store.github ?? []).find((g) => g.tenant === site.tenant && g.installationId);
   // The installation must be the one that owns the repository, not the one the tenant happened to be
-  // bound to. GitHub is the only authority on that; when it disagrees with the binding, believe GitHub
-  // and repair the binding so the next deploy starts from the truth.
+  // bound to. GitHub is the only authority on that.
   const ownerInstall = await installationForOwner(ghApp, owner);
-  const installationId = ownerInstall ?? bound?.installationId;
+  // Bindings are recorded per (tenant, account), never per tenant alone. Binding per tenant was how one
+  // of our own repositories sitting in a customer's workspace rebound that whole tenant to our
+  // installation, after which their next deploy cloned with a token that could not read their repo.
+  const keyed = (store.github ?? []).find(
+    (g) => g.tenant === site.tenant && String(g.account ?? '').toLowerCase() === owner.toLowerCase());
+  if (ownerInstall && keyed?.installationId !== ownerInstall) {
+    if (keyed) { keyed.installationId = ownerInstall; keyed.repairedAt = now(); }
+    else store.github.push({ tenant: site.tenant, installationId: ownerInstall, account: owner, repairedAt: now() });
+    persist();
+  }
+  const legacy = (store.github ?? []).find((g) => g.tenant === site.tenant && g.installationId && !g.account);
+  const installationId = ownerInstall ?? keyed?.installationId ?? legacy?.installationId;
   if (!installationId) return { ok: false, reason: `no GitHub installation covers ${site.repo}` };
-  if (ownerInstall && bound && bound.installationId !== ownerInstall) {
-    bound.installationId = ownerInstall;
-    bound.repairedAt = now();
-    persist();
-  }
-  if (ownerInstall && !bound) {
-    store.github.push({ tenant: site.tenant, installationId: ownerInstall, account: owner, repairedAt: now() });
-    persist();
-  }
   const fresh = await mintInstallationToken(installationId, ghApp.pem, ghApp.appId);
   if (!fresh) return { ok: false, reason: 'GitHub refused an installation token' };
   // Check before writing it. A token without access writes a clone URL that fails one second later,
@@ -1556,6 +1556,23 @@ full instructions.</p>
 // Operator diagnostic: prove the stored App credentials actually sign. A JWT accepted by GET /app
 // is the same primitive every installation token is minted from, so a green result here means a
 // private clone will authenticate. Without it, a bad PEM fails silently as an anonymous clone.
+if (method === 'POST' && path === '/github/bind') {
+  // Explicit binding, for when the records disagree and GitHub is not the only thing that knows better:
+  // an operator has to be able to say "this tenant uses this installation" without a browser.
+  if (!isAdmin) return fail(res, 401, 'admin_required', 'operator only');
+  const body = await read(req);
+  const tenant = String(body.tenant ?? '').trim();
+  const installationId = String(body.installationId ?? '').trim();
+  if (!tenant || !installationId)
+    return fail(res, 400, 'bad_request', 'tenant and installationId are required', '{"tenant":"kappetein","installationId":"191304908","account":"Linqyou-com"}');
+  const account = String(body.account ?? '').trim() || null;
+  store.github = (store.github ?? []).filter((g) => !(g.tenant === tenant && (g.account ?? null) === account));
+  store.github.push({ tenant, installationId, account, boundAt: now() });
+  persist();
+  audit('*app*', 'github.bind', tenant, 'ok', { installationId, account });
+  return json(res, 200, { tenant, installationId, account });
+}
+
 if (method === 'GET' && path === '/github/selfcheck') {
   const qAdmin = String(url.searchParams.get('admin') ?? '');
   if (!(isAdmin || (ADMIN && qAdmin === ADMIN)))
