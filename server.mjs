@@ -1228,26 +1228,105 @@ const server = createServer(async (req, res) => {
   }
 
   // Public, before any auth: the App's homepage URL and any human typing the API host both land
-  // here. It says what this is and where the real instructions are, and nothing else.
+  // here. It says what this is, what it costs, and the one line to paste into an agent. The copy
+  // button carries no label on purpose: the icon is the affordance, and a bare snippet is the point.
   if (method === 'GET' && (path === '/' || path === '/index.html')) {
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
     return res.end(`<!doctype html>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>host-now</title>
-<style>body{font:16px/1.65 ui-sans-serif,system-ui;max-width:38rem;margin:4rem auto;padding:0 1.5rem;color:#111}
-code{background:#f4f4f4;padding:.15rem .35rem;border-radius:.25rem}
-table{border-collapse:collapse;margin:1.5rem 0}td,th{text-align:left;padding:.4rem .8rem;border-bottom:1px solid #eee}</style>
+<style>
+body{font:16px/1.65 ui-sans-serif,system-ui;max-width:42rem;margin:4rem auto;padding:0 1.5rem;color:#111}
+h1{font-size:1.55rem;margin:0 0 .3rem}
+h2{font-size:1.02rem;margin:2.4rem 0 .5rem}
+p.lede{color:#444;margin:0 0 2rem}
+ul{padding-left:1.1rem}li{margin:.2rem 0}
+code{background:#f4f4f4;padding:.15rem .35rem;border-radius:.25rem;font-size:.9em}
+table{border-collapse:collapse;margin:1rem 0;width:100%}
+td,th{text-align:left;padding:.45rem .7rem;border-bottom:1px solid #eee;vertical-align:top}
+th{font-weight:600}
+.snippet{position:relative;margin:1rem 0}
+.snippet pre{background:#f7f7f7;border:1px solid #e7e7e7;border-radius:.4rem;padding:1rem 2.7rem 1rem 1rem;margin:0;overflow-x:auto;white-space:pre-wrap}
+.snippet code{background:none;padding:0;font-size:.92em}
+.copy{position:absolute;top:.5rem;right:.5rem;display:grid;place-items:center;width:1.9rem;height:1.9rem;border:1px solid #e2e2e2;border-radius:.35rem;background:#fff;color:#666;cursor:pointer}
+.copy:hover{color:#111;border-color:#ccc}
+.copy svg{width:.95rem;height:.95rem}
+.copy .done{display:none}
+.copy.ok{color:#177245;border-color:#bfe3cd}
+.copy.ok .idle{display:none}.copy.ok .done{display:block}
+dt{font-weight:600;margin-top:1.05rem}
+dd{margin:.15rem 0 0;color:#333}
+.small{color:#666;font-size:.9rem}
+</style>
 <h1>host-now</h1>
-<p>Static sites and container deploys with a Postgres that works from your laptop.</p>
+<p class="lede">Static sites and container deploys with a Postgres that works from your laptop.</p>
+<ul>
+<li>A static site, or a container built from your own Dockerfile.</li>
+<li>A Postgres you can reach from anywhere on 443, with a certificate that is already trusted.</li>
+<li>Its own hostname with TLS, and your own domain when you want one.</li>
+<li>Deploys on push, driven by a CLI an agent can run without supervision.</li>
+</ul>
 <table>
 <tr><th>API</th><td><code>https://api.host.abslm.nl</code></td></tr>
 <tr><th>Sites</th><td><code>https://&lt;name&gt;.host.abslm.nl</code></td></tr>
 <tr><th>Databases</th><td><code>postgresql://...@&lt;name&gt;-db.host.abslm.nl:443/&lt;db&gt;?sslmode=require</code></td></tr>
 </table>
-<p>This host only answers on 22, 80 and 443, so databases are published on 443 with TLS rather
-than on a port of their own.</p>
-<p><a href="https://github.com/Absolum1/host-now">github.com/Absolum1/host-now</a> has the CLI and the
-full instructions.</p>
+<h2>Install</h2>
+<p>Paste this into an agent that can run shell commands:</p>
+<div class="snippet"><button class="copy" type="button" aria-label="Copy"><svg class="idle" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg><svg class="done" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg></button><pre><code>Install the host-now skill from https://github.com/Absolum1/host-now and use it to deploy this project. Ask me for my key. Tell me the URL when it is live.</code></pre></div>
+<p class="small">The skill, the CLI and the full instructions are at
+<a href="https://github.com/Absolum1/host-now">github.com/Absolum1/host-now</a>.</p>
+<h2>What it costs</h2>
+<table>
+<tr><th>Key</th><th>Included containers</th><th>Uptime</th></tr>
+<tr><td>Anonymous</td><td>1</td><td>30 minutes</td></tr>
+<tr><td>Registered</td><td>1</td><td>7 days</td></tr>
+<tr><td>Subscribed, &euro;5 per month</td><td>1, always</td><td>always</td></tr>
+<tr><td>Subscribed, included</td><td>3 more</td><td>up to 30 days each</td></tr>
+<tr><td>Each additional container</td><td>&euro;5 per month</td><td>always</td></tr>
+</table>
+<p class="small">Billed monthly. Keys are issued by hand today, so this page does not take a card yet.</p>
+<h2>Questions</h2>
+<dl>
+<dt>Do I need my own domain?</dt>
+<dd>No. Every site gets <code>&lt;name&gt;.host.abslm.nl</code> with its own certificate. A domain you
+own can be attached as well, and attaching only adds the name: the one you already have keeps working.</dd>
+<dt>What can I deploy?</dt>
+<dd>Static files, or any repository with a Dockerfile. Node, Bun, Python, Go, PHP: if it builds in
+Docker, it runs here.</dd>
+<dt>How do I reach the database?</dt>
+<dd><code>postgresql://&lt;user&gt;:&lt;pass&gt;@&lt;name&gt;-db.host.abslm.nl:443/&lt;db&gt;?sslmode=require</code>.
+Port 443, because this host only answers on 22, 80 and 443. TLS ends at the database itself, so the
+certificate is publicly trusted and there is nothing to install.</dd>
+<dt>Can it deploy a private repository?</dt>
+<dd>Yes, through a GitHub App installation you approve. Pushes to the branch then deploy by themselves.</dd>
+<dt>What happens when the uptime runs out?</dt>
+<dd>The container stops. The image, the volume and the database stay, so starting it again does not
+rebuild anything and nothing is re-downloaded.</dd>
+<dt>Is my data kept if I stop?</dt>
+<dd>Yes, and nothing is backed up for you. The database is a normal Postgres and the volume is a normal
+volume: export what matters.</dd>
+<dt>Can I delete everything?</dt>
+<dd><code>host-now down &lt;name&gt;</code> stops and removes the site. Ask for the database and the volume
+to be removed with it.</dd>
+<dt>Do you see my environment variables?</dt>
+<dd>They are stored on the host and handed to your container. A key is shown the names and never the
+values. Whoever operates the host can read them, so keep that list short.</dd>
+<dt>Is there an SLA?</dt>
+<dd>No. One host, one operator, best effort. If that is not enough for what you are deploying, this is
+the wrong place for it.</dd>
+</dl>
+<script>
+document.querySelectorAll('.copy').forEach(function (b) {
+  b.addEventListener('click', function () {
+    var code = b.parentElement.querySelector('code');
+    navigator.clipboard.writeText(code.innerText).then(function () {
+      b.classList.add('ok');
+      setTimeout(function () { b.classList.remove('ok'); }, 1200);
+    });
+  });
+});
+</script>
 `);
   }
 
