@@ -1573,6 +1573,28 @@ if (method === 'POST' && path === '/github/bind') {
   return json(res, 200, { tenant, installationId, account });
 }
 
+if (method === 'POST' && path === '/github/unbind') {
+  // The pair to /github/bind, because a binding that is wrong has to be removable without inventing a
+  // second tenant to move a site into. Without this the only way to drop one was to rebind over it and
+  // leave a duplicate behind, which is exactly what happened.
+  if (!isAdmin) return fail(res, 401, 'admin_required', 'operator only');
+  const body = await read(req);
+  const tenant = String(body.tenant ?? '').trim();
+  if (!tenant) return fail(res, 400, 'bad_request', 'tenant is required');
+  const installationId = body.installationId == null ? null : String(body.installationId);
+  const account = body.account == null ? null : String(body.account);
+  const before = (store.github ?? []).length;
+  store.github = (store.github ?? []).filter((g) => {
+    if (g.tenant !== tenant) return true;
+    if (installationId && String(g.installationId) !== installationId) return true;
+    if (account && String(g.account ?? '') !== account) return true;
+    return false;
+  });
+  persist();
+  audit('*app*', 'github.unbind', tenant, 'ok', { installationId, account, removed: before - store.github.length });
+  return json(res, 200, { tenant, removed: before - store.github.length, github: store.github.filter((g) => g.tenant === tenant) });
+}
+
 if (method === 'GET' && path === '/github/selfcheck') {
   const qAdmin = String(url.searchParams.get('admin') ?? '');
   if (!(isAdmin || (ADMIN && qAdmin === ADMIN)))
