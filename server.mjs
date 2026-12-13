@@ -1257,6 +1257,8 @@ th{font-weight:600}
 dt{font-weight:600;margin-top:1.05rem}
 dd{margin:.15rem 0 0;color:#333}
 .small{color:#666;font-size:.9rem}
+.foot{margin:2.6rem 0 0;color:#666;font-size:.9rem}
+.foot a{color:#444}
 </style>
 <h1>host-now</h1>
 <p class="lede">Static sites and container deploys with a Postgres that works from your laptop.</p>
@@ -1312,10 +1314,14 @@ to be removed with it.</dd>
 <dt>Do you see my environment variables?</dt>
 <dd>They are stored on the host and handed to your container. A key is shown the names and never the
 values. Whoever operates the host can read them, so keep that list short.</dd>
-<dt>Is there an SLA?</dt>
-<dd>No. One host, one operator, best effort. If that is not enough for what you are deploying, this is
-the wrong place for it.</dd>
+<dt>Where is the service hosted?</dt>
+<dd>One machine in Amsterdam, the Netherlands, at Hivelocity, and everything runs on it: containers,
+databases, and the certificates that serve them. DNS for <code>abslm.nl</code> is at Cloudflare, but
+traffic reaches that machine directly. There is no second region and no failover, which is the honest
+shape of a service this size.</dd>
 </dl>
+<p class="foot"><a href="https://abslm.nl/legal/privacy">Privacy notice</a> &middot;
+<a href="https://abslm.nl/legal/terms">Terms of service</a></p>
 <script>
 document.querySelectorAll('.copy').forEach(function (b) {
   b.addEventListener('click', function () {
